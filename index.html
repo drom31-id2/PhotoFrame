@@ -803,8 +803,8 @@ window.fetch=async (url,opt={})=>{
         fragment.append(section);
       });grid.replaceChildren(fragment);
     }
-    grid.querySelectorAll('img').forEach(img=>{
-      const fail=()=>{img.hidden=true;img.nextElementSibling.hidden=false;};
+    grid.querySelectorAll('.photo-thumb img').forEach(img=>{
+      const fail=()=>{img.hidden=true;if(img.nextElementSibling)img.nextElementSibling.hidden=false;};
       img.addEventListener('error',fail,{once:true});if(img.complete&&!img.naturalWidth)fail();
     });
     const filtered=!!(state.query.trim()||state.mediaFilter||(timeline&&state.dateFilter));
