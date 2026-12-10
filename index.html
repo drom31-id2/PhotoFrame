@@ -641,6 +641,60 @@ body .v18-albums .v18-folder>button::before,body .v18-albums .v18-folder>button:
 body .v18-albums .pf-cover-stack,body .desk-tray .desk-folder .pf-cover-stack{top:26%!important;height:41%!important}
 @media (hover:hover) and (prefers-reduced-motion:no-preference){body :is(.v18-albums .v18-folder>button,.desk-tray .desk-folder)::after{transition:filter .25s ease!important}body :is(.v18-albums .v18-folder>button,.desk-tray .desk-folder):hover::after{filter:brightness(1.13) drop-shadow(0 0 5px #f1d49a32)}}
 </style>
+<style id="pf-grillme-viewer-frame">
+
+/* Spatial optics and integrated photo frame, Grill Me v1. */
+#viewer{--pf-zoom-t:0;--pf-flow-ease:cubic-bezier(.22,.7,.25,1)}
+#viewer .pf-photo-backdrop{position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:0;opacity:.27;mask-image:radial-gradient(ellipse at center,#000 5%,#0007 38%,transparent 77%);transition:opacity .65s ease}
+#viewer .pf-photo-backdrop img{position:absolute;inset:-10%;width:120%;height:120%;object-fit:cover;filter:blur(70px) saturate(.75);opacity:0;transition:opacity .65s var(--pf-flow-ease)}
+#viewer .pf-photo-backdrop img.pf-backdrop-active{opacity:1}
+#viewer #cover-flow{z-index:1;opacity:calc(1 - var(--pf-zoom-t));transition:opacity .18s ease}
+#viewer .vw-body:has(.zoomed) #cover-flow{display:block}
+#viewer .vw-body:has(#vw-inspector:not([hidden])) #cover-flow,#viewer.pf-frame-mode #cover-flow{display:none!important}
+#viewer.pf-deep-zoom #cover-flow{pointer-events:none}
+#viewer.pf-deep-zoom .cover-side{pointer-events:none!important}
+#viewer #viewer-stage.zoomed{display:grid!important;place-items:safe center;overflow:auto!important}
+#viewer .cover-side{left:calc(var(--flow-x) + var(--flow-sign)*var(--pf-zoom-t)*12%)!important;background:transparent!important;border:0!important;overflow:visible!important;isolation:isolate;box-shadow:none!important;border-radius:12px!important;transition:left .65s var(--pf-flow-ease),width .65s var(--pf-flow-ease),height .65s var(--pf-flow-ease),transform .65s var(--pf-flow-ease),opacity .65s var(--pf-flow-ease)!important}
+#viewer .cover-side img{filter:blur(var(--flow-blur)) saturate(var(--flow-sat))!important;opacity:var(--flow-image-opacity)!important;object-fit:contain!important;background:transparent!important;border-radius:12px!important;mask-image:radial-gradient(ellipse at center,#000 68%,#000c 88%,#0005 100%);transition:filter .65s var(--pf-flow-ease),opacity .65s var(--pf-flow-ease)!important}
+#viewer .cover-side::after{border-radius:inherit;opacity:calc(var(--flow-glass)*.52)!important;box-shadow:none!important;filter:blur(5px)!important;background:radial-gradient(ellipse at var(--flow-light-x) 8%,#fff5,transparent 58%)!important;animation:none!important;transition:opacity .3s ease!important}
+#viewer .cover-side:hover{box-shadow:none!important;border-color:transparent!important}
+#viewer .cover-side:hover::after{opacity:.52!important}
+#viewer .pf-flow-ghost{position:fixed;z-index:9;pointer-events:none;object-fit:contain;border-radius:16px;transform-origin:center}
+#viewer #viewer-stage:not(.zoomed) img{border-radius:8px!important;box-shadow:0 10px 24px #07171744!important}
+#viewer.pf-frame-mode .pf-photo-backdrop{mask-image:none;opacity:1}
+#viewer.pf-frame-mode .pf-photo-backdrop img{filter:blur(48px) saturate(.8) brightness(.62);transform:scale(1.05)}
+#viewer.pf-frame-mode[data-pf-fill="contain"] .pf-photo-backdrop,#viewer.pf-frame-mode[data-pf-fill="cover"] .pf-photo-backdrop{opacity:0}
+#viewer.pf-frame-mode #viewer-stage img{border-radius:0!important;box-shadow:none!important}
+#viewer.pf-frame-mode .vw-body{background:#152626!important}
+body[data-pf-palette="retro"] #viewer.pf-frame-mode .vw-body{background:#152626!important}
+.pf-frame-tools::before{content:"";position:absolute;inset:auto 0 0;height:32%;background:linear-gradient(0deg,#061010a0,transparent);pointer-events:none}
+.pf-frame-clock{top:auto!important;bottom:32px;left:32px;gap:12px;max-width:min(38vw,460px)}
+.pf-frame-time{display:grid;gap:3px}
+.pf-frame-time[hidden],.pf-frame-weather[hidden],.pf-frame-shot[hidden],.pf-frame-settings[hidden]{display:none!important}
+.pf-frame-weather{display:grid;gap:5px;font-size:clamp(12px,1.3vw,17px)}
+.pf-frame-weather b{font-weight:550}
+.pf-frame-weather small{font-size:.85em;color:#e3e9df;line-height:1.35}
+.pf-frame-weather .pf-weather-source{opacity:.72;font-size:.7em}
+.pf-frame-shot{position:absolute;right:32px;bottom:34px;text-align:right;display:grid;gap:6px;max-width:34vw}
+.pf-frame-shot small{font-size:clamp(10px,1vw,13px);opacity:.72}
+.pf-frame-shot b{font-size:clamp(14px,1.6vw,22px);font-weight:500}
+.pf-frame-capsule{bottom:30px;background:#152626b8!important;border:1px solid #d6e8df44}
+.pf-frame-settings{pointer-events:auto;position:absolute;right:24px;top:24px;bottom:auto;max-height:calc(100% - 48px);overflow:auto;width:min(420px,calc(100% - 48px));padding:20px;box-sizing:border-box;display:grid;gap:12px;border:1px solid #c0dace44;border-radius:22px;background:#203737f5;color:#f3e9d8;box-shadow:0 15px 40px #0005;text-shadow:none}
+.pf-frame-settings header{display:flex;align-items:center;justify-content:space-between}
+.pf-frame-settings h2{margin:0;font-size:20px}
+.pf-frame-settings label{display:flex;gap:12px;align-items:center;justify-content:space-between;font-size:14px;min-height:36px}
+#viewer .pf-frame-settings select,#viewer .pf-frame-settings input[type=search]{background:#ffffff0b!important;border:1px solid #c0dace44!important;border-radius:999px!important;color:inherit!important;max-width:62%;min-width:0;padding:8px 12px!important}
+#viewer .pf-frame-settings select option{background:#203737;color:#f3e9d8}
+#viewer .pf-frame-settings button{border:1px solid #c0dace44!important;border-radius:999px!important;background:#ffffff0a!important;color:#f3e9d8!important;padding:7px 12px}
+#viewer .pf-frame-settings button:hover{background:#f1d49a25!important}
+.pf-frame-location{display:grid;gap:9px;padding-top:12px;border-top:1px solid #c0dace33}
+.pf-frame-location small{font-size:12px;line-height:1.4;color:#c0c9bb}
+.pf-city-search{display:flex;gap:8px}
+.pf-city-search input{flex:1}
+.pf-city-results{display:grid;gap:6px}
+@media(max-width:640px){.pf-frame-clock{left:16px;bottom:80px;max-width:56vw}.pf-frame-shot{right:16px;bottom:80px;max-width:38vw}.pf-frame-capsule{bottom:14px}.pf-frame-settings{top:12px;right:12px;width:calc(100% - 24px);max-height:calc(100% - 24px)}}
+@media(prefers-reduced-motion:reduce){#viewer .cover-side,#viewer .cover-side img,#viewer #cover-flow,#viewer .pf-photo-backdrop,#viewer .pf-photo-backdrop img{transition:none!important}}
+</style>
 </head>
 <body class="dark">
 <div class="app-shell" id="app">
@@ -1147,7 +1201,11 @@ window.fetch=async (url,opt={})=>{
   function openViewer(index,trigger){
     const dialog=$('#viewer');
     const entering=!dialog.open;const origin=entering&&trigger?.querySelector('img')?.getBoundingClientRect();const direction=entering?0:Math.sign(index-state.activeIndex);if(entering){viewerPhotos=state.results;viewerTrigger=trigger||document.activeElement;}
-    if(index<0||index>=viewerPhotos.length)return;
+    if(!viewerPhotos.length)return;
+    index=((index%viewerPhotos.length)+viewerPhotos.length)%viewerPhotos.length;
+    const oldIndex=state.activeIndex,fromSide=!entering?Array.from($('#cover-flow').children).find(el=>Number(el.dataset.flowIndex)===index)?.getBoundingClientRect():null;
+    const oldImg=$('#viewer-stage img'),oldRect=oldImg?.getBoundingClientRect();
+    const oldSrc=oldImg?.currentSrc||oldImg?.src;
     state.activeIndex=index;
     const p=viewerPhotos[index],seq=++viewerSequence,preview=previewSrc(p);
     const stage=$('#viewer-stage'),status=$('#viewer-status'),zoom=$('#viewer-zoom');
@@ -1158,26 +1216,46 @@ window.fetch=async (url,opt={})=>{
       img.onload=()=>{
         if(seq!==viewerSequence)return;
         if(!full&&stage.dataset.mode==='original')return;
-        const frame=dialog.classList.contains('pf-frame-mode'),first=!stage.querySelector('img'),frameFirst=frame&&stage.dataset.frameShown!==String(seq);stage.replaceChildren(img);applyWorkspaceZoom();stage.dataset.mode=full?'original':'preview';if(frameFirst){stage.dataset.frameShown=String(seq);if(!reducedMotion())img.animate([{opacity:0},{opacity:1}],{duration:480,easing:'ease-in-out'});}else if(!frame&&first&&!reducedMotion()){const r=img.getBoundingClientRect();if(origin&&r.width&&r.height){img.animate([{transform:`translate(${origin.left+origin.width/2-r.left-r.width/2}px,${origin.top+origin.height/2-r.top-r.height/2}px) scale(${origin.width/r.width},${origin.height/r.height})`,opacity:.7},{transform:'none',opacity:1}],{duration:420,easing:'cubic-bezier(.2,.8,.2,1)'});}else if(direction)img.animate([{transform:`translateX(${direction*32}px)`,opacity:.45},{transform:'none',opacity:1}],{duration:260,easing:'ease-out'});}
+        const frame=dialog.classList.contains('pf-frame-mode'),first=stage.dataset.shownSeq!==String(seq);
+        stage.replaceChildren(img);stage.dataset.shownSeq=String(seq);stage.dataset.mode=full?'original':'preview';applyWorkspaceZoom();
+        pfUpdateBackdrop(img,p);
+        if(first&&!reducedMotion()){
+          const dest=img.getBoundingClientRect(),start=entering?origin:fromSide;
+          if(frame){img.animate([{opacity:.15},{opacity:1}],{duration:480,easing:'ease-in-out'});}
+          else if(start?.width&&dest.width&&dest.height){
+            const dx=start.left+start.width/2-dest.left-dest.width/2,dy=start.top+start.height/2-dest.top-dest.height/2,sc=Math.min(start.width/dest.width,start.height/dest.height);
+            img.animate([{transform:'translate('+dx+'px,'+dy+'px) scale('+sc+')',filter:entering?'none':'blur(8px)',opacity:.75},{transform:'none',filter:'none',opacity:1}],{duration:650,easing:'cubic-bezier(.22,.7,.25,1)'});
+          }else if(direction){img.animate([{transform:'translateX('+(direction*32)+'px)',opacity:.65},{transform:'none',opacity:1}],{duration:650,easing:'cubic-bezier(.22,.7,.25,1)'});}
+          if(!frame&&!entering&&oldIndex!==index&&oldSrc&&oldRect?.width){
+            const side=Array.from($('#cover-flow').children).find(el=>Number(el.dataset.flowIndex)===oldIndex),target=side?.getBoundingClientRect();
+            if(target?.width&&target.height){
+              const ghost=document.createElement('img');ghost.src=oldSrc;ghost.alt='';ghost.className='pf-flow-ghost';
+              Object.assign(ghost.style,{left:oldRect.left+'px',top:oldRect.top+'px',width:oldRect.width+'px',height:oldRect.height+'px'});dialog.append(ghost);
+              const dx=target.left+target.width/2-oldRect.left-oldRect.width/2,dy=target.top+target.height/2-oldRect.top-oldRect.height/2,sc=Math.min(target.width/oldRect.width,target.height/oldRect.height);
+              const motion=ghost.animate([{transform:'none',opacity:1,filter:'none'},{transform:'translate('+dx+'px,'+dy+'px) scale('+sc+')',opacity:0,filter:'blur(8px)'}],{duration:650,easing:'cubic-bezier(.22,.7,.25,1)'});
+              motion.finished.then(()=>ghost.remove(),()=>ghost.remove());
+            }
+          }
+        }
         if(full){status.textContent=`Оригинал · ${img.naturalWidth} × ${img.naturalHeight}`;zoom.hidden=false;}
         else if(!original||stage.dataset.failed==='true')status.textContent='Доступна только миниатюра.';
       };
       img.onerror=()=>{
         if(seq!==viewerSequence)return;
-        if(full){stage.dataset.failed='true';status.textContent=stage.dataset.mode==='preview'?'Оригинал недоступен; показана миниатюра.':'Оригинал недоступен.';}
-        else if(!original)status.textContent='Изображение недоступно.';
+        if(full){stage.dataset.failed='true';status.textContent=stage.dataset.mode==='preview'?'Оригинал недоступен; показана миниатюра.':'Оригинал недоступен.';if(!preview||preview===original){stage.replaceChildren();pfClearBackdrop();}}
+        else if(!original){status.textContent='Изображение недоступно.';stage.replaceChildren();pfClearBackdrop();}
       };
       img.src=src;
     };
-    if(!dialog.classList.contains('pf-frame-mode')||!preview&&!original)stage.replaceChildren();stage.dataset.mode='';stage.dataset.failed='';
+    dialog.querySelectorAll('.pf-flow-ghost').forEach(el=>el.remove());if(entering||!preview&&!original){stage.replaceChildren();pfClearBackdrop();}stage.dataset.mode='';stage.dataset.failed='';
     status.textContent=original?'Загрузка оригинала…':preview?'Загрузка миниатюры…':mediaKind(p)==='video'?'Воспроизведение видео здесь недоступно.':'Для этого формата нет доступного изображения.';
     if(preview)install(preview,original===preview);
     if(original&&original!==preview)install(original,true);else if(original===preview&&original){stage.dataset.mode="";}
     $('#viewer-caption').textContent=`${name(p)}${dateLabel(p)?` · ${dateLabel(p)}`:''}`;
     $('#viewer-details').innerHTML=`<dl>${exifMarkup(p)}</dl>`;
-    $('#viewer-prev').disabled=index===0;$('#viewer-next').disabled=index===viewerPhotos.length-1;
+    $('#viewer-prev').disabled=viewerPhotos.length<2;$('#viewer-next').disabled=viewerPhotos.length<2;
     renderAlbums();updateViewerAlbumAction();refreshWorkspace();
-    if(!dialog.open){dialog.setAttribute('open','');document.body.classList.add('vw-open');$('#viewer-close').focus();}
+    if(!dialog.open){dialog.setAttribute('open','');document.body.classList.add('vw-open');$('#viewer-close').focus();requestAnimationFrame(()=>{applyWorkspaceZoom();renderCoverFlow();});}
   }
   function pfFavoriteHeart(p, favorite){
   const uid=String(p.photo_uid);
@@ -1224,6 +1302,16 @@ window.fetch=async (url,opt={})=>{
   const scale=Math.min(maxW/w,maxH/h);
   return {width:w*scale,height:h*scale,scale};
 }
+  function pfLoopSlots(n,index){
+  if(n<2)return [];
+  const used=new Set([index]),slots=[];
+  for(const d of [-1,1,-2,2,-3,3]){
+    const i=((index+d)%n+n)%n;
+    if(used.has(i))continue;
+    used.add(i);slots.push({d,i});
+  }
+  return slots;
+}
   function pfCoverMetrics(d){
   const n=Math.abs(d),side=Math.sign(d),offset=[24,35,43][n-1];
   return {x:50+side*offset,width:[23,18,12][n-1],height:[69,57,45][n-1],angle:-side*[21,31,40][n-1],blur:n*8,sat:[.94,.83,.72][n-1],opacity:[.97,.91,.85][n-1],glass:[.44,.58,.72][n-1],light:side<0?'82%':'18%',delay:-n*1.1-(side>0?.5:0)};
@@ -1233,6 +1321,7 @@ window.fetch=async (url,opt={})=>{
     const full=frame||!inspector.hidden;
     const w=frame?body.clientWidth:full?Math.max(1,body.clientWidth-inspector.offsetWidth):body.clientWidth*.36;
     const h=body.clientHeight*(frame?1:.94);
+    if(frame&&pfFramePrefs.fill==='cover'){const scale=Math.max(w/img.naturalWidth,h/img.naturalHeight);return {width:img.naturalWidth*scale,height:img.naturalHeight*scale,scale};}
     return pfFitSize(img.naturalWidth,img.naturalHeight,w,h);
   }
   function applyWorkspaceZoom(){
@@ -1241,6 +1330,7 @@ window.fetch=async (url,opt={})=>{
     const z=frame?1:Math.max(1,Number(range.value)/100);
     const fit=pfViewerBase(img);if(!fit)return;
     stage.classList.toggle('zoomed',!frame&&z>1.001);
+    const t=frame?0:Math.min(1,Math.max(0,(z-1)/.9));d.style.setProperty('--pf-zoom-t',String(t));d.classList.toggle('pf-deep-zoom',t>=.999);
     img.style.width=(fit.width*z)+'px';img.style.height=(fit.height*z)+'px';
     $('#vw-percent').textContent=z===1?'Вписать':Math.round(fit.scale*z*100)+'%';
   }
@@ -1252,15 +1342,14 @@ window.fetch=async (url,opt={})=>{
     const w=im.naturalWidth||Number(p?.exif?.width)||4,h=im.naturalHeight||Number(p?.exif?.height)||3;
     const fit=pfFitSize(w,h,host.clientWidth*m.width/100,host.clientHeight*m.height/100);
     if(!fit)return;
-    const values={'--flow-x':m.x+'%','--flow-width':fit.width+'px','--flow-height':fit.height+'px','--flow-angle':m.angle+'deg','--flow-blur':m.blur+'px','--flow-sat':m.sat,'--flow-image-opacity':m.opacity,'--flow-glass':m.glass,'--flow-light-x':m.light,'--flow-delay':m.delay+'s'};
+    const values={'--flow-sign':Math.sign(d),'--flow-x':m.x+'%','--flow-width':fit.width+'px','--flow-height':fit.height+'px','--flow-angle':m.angle+'deg','--flow-blur':m.blur+'px','--flow-sat':m.sat,'--flow-image-opacity':m.opacity,'--flow-glass':m.glass,'--flow-light-x':m.light,'--flow-delay':m.delay+'s'};
     for(const [key,value] of Object.entries(values))b.style.setProperty(key,String(value));
   }
   function renderCoverFlow(){
     const host=$('#cover-flow'),wanted=new Set();
     if($('#viewer').classList.contains('pf-frame-mode'))return;
-    for(let d=-3;d<=3;d++){
-      if(!d)continue;
-      const i=state.activeIndex+d,p=viewerPhotos[i];if(!p||!previewSrc(p))continue;
+    for(const {d,i} of pfLoopSlots(viewerPhotos.length,state.activeIndex)){
+      const p=viewerPhotos[i];if(!p||!previewSrc(p))continue;
       const key=String(i);wanted.add(key);
       let b=Array.from(host.children).find(el=>el.dataset.flowIndex===key);
       if(!b){b=document.createElement('button');const im=document.createElement('img');b.type='button';b.className='cover-side';b.dataset.flowIndex=key;b.setAttribute('aria-label',name(p));im.alt='';im.onload=()=>pfSizeCover(b);b.append(im);b.onclick=()=>openViewer(i);host.append(b);im.src=previewSrc(p);if(!reducedMotion())b.animate([{opacity:0},{opacity:1}],{duration:200});}
@@ -1268,31 +1357,185 @@ window.fetch=async (url,opt={})=>{
     }
     for(const b of Array.from(host.children))if(!wanted.has(b.dataset.flowIndex))b.remove();
   }
-  let pfFrameTimer=null,pfFrameHide=null,pfFrameClock=null,pfFramePlaying=false;
-  const pfFrameDialog=$('#viewer');
+  function pfShotInfo(p){
+  if(!p)return null;
+  const ex=p.exif||{},source=String(p.capture_date_source||'').toLowerCase();
+  function valid(raw){
+    const m=String(raw??'').match(/^(\d{4})[:-](\d{2})[:-](\d{2})(?:[T\s]|$)/);
+    if(!m)return null;
+    const iso=m.slice(1).join('-'),d=new Date(iso+'T00:00:00Z');
+    return Number.isNaN(d.valueOf())||d.toISOString().slice(0,10)!==iso?null:d.toLocaleDateString('ru-RU',{year:'numeric',month:'long',day:'numeric',timeZone:'UTC'});
+  }
+  const original=valid(ex.DateTimeOriginal||ex.date_time_original||ex.datetime_original||ex.dateTimeOriginal);
+  if(original)return {label:'Дата съёмки · EXIF',date:original};
+  const indexed=valid(p.capture_date);
+  if(indexed&&source==='exif')return {label:'Дата съёмки · EXIF',date:indexed};
+  const archive=valid(ex.CreateDate||ex.create_date||ex.DateTimeDigitized||ex.date_time_digitized||p.xmp?.DateCreated||p.xmp?.date_created);
+  if(archive)return {label:'Дата в метаданных',date:archive};
+  if(indexed)return {label:/xmp|iptc|archive|metadata/.test(source)?'Дата в архивных метаданных':/file|mtime|created|modified|fallback/.test(source)?'По дате файла':'Дата в каталоге · источник не подтверждён',date:indexed};
+  return null;
+}
+  function pfWeatherKind(code){
+  if(code===0)return ['clear','Ясно','☀'];
+  if(code===1||code===2)return ['partly','Переменная облачность','⛅'];
+  if(code===3)return ['cloud','Облачно','☁'];
+  if([45,48].includes(code))return ['fog','Туман','≋'];
+  if([51,53,55,56,57].includes(code))return ['drizzle','Морось','☂'];
+  if([61,63,65,66,67,80,81,82].includes(code))return ['rain','Дождь','☂'];
+  if([71,73,75,77,85,86].includes(code))return ['snow','Снег','❄'];
+  if([95,96,99].includes(code))return ['storm','Гроза','ϟ'];
+  return ['unknown','Нет данных',''];
+}
+  function pfWeatherSummary(data){
+  const c=data?.current,h=data?.hourly;
+  if(!c||!Number.isFinite(c.temperature_2m)||!Number.isFinite(c.weather_code)||typeof c.time!=='string')throw Error('Некорректный ответ погоды');
+  const current=pfWeatherKind(c.weather_code),temp=Math.round(c.temperature_2m);
+  let next='';
+  const times=h?.time||[],codes=h?.weather_code||[],temps=h?.temperature_2m||[];
+  let seen=0;
+  for(let i=0;i<times.length;i++){
+    if(typeof times[i]!=='string'||times[i]<=c.time)continue;
+    if(++seen>12)break;
+    const k=pfWeatherKind(codes[i]),v=temps[i];
+    const change=k[0]!=='unknown'&&k[0]!==current[0]&&!(k[0]==='partly'&&current[0]==='cloud')&&!(k[0]==='cloud'&&current[0]==='partly');
+    const heat=Number.isFinite(v)&&Math.abs(v-c.temperature_2m)>=3;
+    if(change||heat){next=(change?k[1]:'Температура '+(v>0?'+':'')+Math.round(v)+'°')+' около '+times[i].slice(11,16);break;}
+  }
+  return {current:current[2]+' '+(temp>0?'+':'')+temp+'° · '+current[1],next};
+}
+
+  let pfFrameTimer=null,pfFrameHide=null,pfFrameClock=null,pfWeatherTimer=null,pfFramePlaying=false,pfFrameOrigin=null,pfWeatherSeq=0,pfPlaceSeq=0,pfWeatherAbort=null,pfLastShot=null;
+  const pfFrameDialog=$('#viewer'),pfFrameKey='photoframe.frame.settings.v1',pfWeatherKey='photoframe.frame.weather.v1';
+  function pfRead(key,fallback){try{const value=JSON.parse(localStorage.getItem(key)||'null');return value&&typeof value==='object'?value:fallback}catch(_){return fallback}}
+  function pfWrite(key,value){try{localStorage.setItem(key,JSON.stringify(value))}catch(_){}}
+  const savedFrame=pfRead(pfFrameKey,{});
+  function pfValidPlace(p){return !!(p&&typeof p.name==='string'&&Number.isFinite(p.lat)&&Number.isFinite(p.lon)&&Math.abs(p.lat)<=90&&Math.abs(p.lon)<=180);}
+  const pfFramePrefs={source:typeof savedFrame.source==='string'?savedFrame.source:'current',seconds:[5,10,15,20,30,60].includes(savedFrame.seconds)?savedFrame.seconds:10,order:savedFrame.order==='shuffle'?'shuffle':'sequence',fill:['adaptive','contain','cover'].includes(savedFrame.fill)?savedFrame.fill:'adaptive',clock:savedFrame.clock!==false,weather:savedFrame.weather!==false,shot:savedFrame.shot!==false,place:pfValidPlace(savedFrame.place)?savedFrame.place:null,locationMode:savedFrame.locationMode==='auto'?'auto':'manual'};
   const pfFrameTools=document.createElement('div');pfFrameTools.className='pf-frame-tools';pfFrameTools.hidden=true;
-  pfFrameTools.innerHTML='<div class="pf-frame-clock"><strong></strong><span></span></div><div class="pf-frame-capsule" role="group" aria-label="Управление фоторамкой"><button type="button" data-frame="prev" aria-label="Предыдущий кадр">‹</button><button type="button" data-frame="play" aria-label="Пауза">Ⅱ</button><button type="button" data-frame="next" aria-label="Следующий кадр">›</button><button type="button" data-frame="exit" aria-label="Выйти из фоторамки">×</button></div>';
+  pfFrameTools.innerHTML='<div class="pf-frame-clock"><div class="pf-frame-time"><strong></strong><span></span></div><div class="pf-frame-weather"><b></b><small></small><small class="pf-weather-source"></small></div></div><div class="pf-frame-shot"><small></small><b></b></div><div class="pf-frame-capsule" role="group" aria-label="Управление фоторамкой"><button type="button" data-frame="prev" aria-label="Предыдущий кадр">‹</button><button type="button" data-frame="play" aria-label="Пауза">Ⅱ</button><button type="button" data-frame="next" aria-label="Следующий кадр">›</button><button type="button" data-frame="settings" aria-label="Настройки фоторамки">⚙</button><button type="button" data-frame="exit" aria-label="Выйти из фоторамки">×</button></div><section class="pf-frame-settings" hidden role="dialog" aria-label="Настройки фоторамки"><header><h2>Фоторамка</h2><button type="button" data-frame="done" aria-label="Закрыть настройки">×</button></header><label>Источник<select data-pref="source"></select></label><label>Интервал<select data-pref="seconds"><option value="5">5 секунд</option><option value="10">10 секунд</option><option value="15">15 секунд</option><option value="20">20 секунд</option><option value="30">30 секунд</option><option value="60">1 минута</option></select></label><label>Порядок<select data-pref="order"><option value="sequence">По порядку</option><option value="shuffle">Случайный</option></select></label><label>Заполнение<select data-pref="fill"><option value="adaptive">Адаптивное</option><option value="contain">Вписать</option><option value="cover">Заполнить с обрезкой</option></select></label><label>Часы и дата<input type="checkbox" data-pref="clock"></label><label>Погода<input type="checkbox" data-pref="weather"></label><label>Дата съёмки<input type="checkbox" data-pref="shot"></label><div class="pf-frame-location"><strong>Город для погоды</strong><small>Выбранный город или округлённые координаты передаются Open-Meteo. Фотографии и EXIF не передаются.</small><button type="button" data-frame="auto">Определить автоматически</button><form class="pf-city-search"><input type="search" aria-label="Название города" placeholder="Название города" maxlength="100"><button type="submit">Найти</button></form><div class="pf-city-results"></div><small class="pf-location-status" role="status"></small><button type="button" data-frame="clear-location">Сбросить город</button></div></section>';
   pfFrameDialog.append(pfFrameTools);
-  function pfFrameTick(){const now=new Date();pfFrameTools.querySelector('strong').textContent=now.toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'});pfFrameTools.querySelector('.pf-frame-clock span').textContent=now.toLocaleDateString('ru-RU',{weekday:'long',day:'numeric',month:'long'});}
-  function pfFrameStep(step){const n=viewerPhotos.length;if(n)openViewer((state.activeIndex+step+n)%n);}
-  function pfFrameSchedule(){clearInterval(pfFrameTimer);pfFrameTimer=null;if(pfFramePlaying&&pfFrameDialog.classList.contains('pf-frame-mode'))pfFrameTimer=setInterval(()=>pfFrameStep(1),10000);}
+  const pfFrameSettings=pfFrameTools.querySelector('.pf-frame-settings'),pfWeatherBox=pfFrameTools.querySelector('.pf-frame-weather');
+  const pfBackdrop=document.createElement('div');pfBackdrop.className='pf-photo-backdrop';pfBackdrop.setAttribute('aria-hidden','true');
+  const pfBackdropLayers=[new Image(),new Image()];let pfBackdropIndex=0;
+  for(const im of pfBackdropLayers){im.alt='';im.decoding='async';pfBackdrop.append(im);}
+  pfFrameDialog.querySelector('.vw-body').prepend(pfBackdrop);
+  function pfClearBackdrop(){pfBackdropLayers.forEach(im=>{im.classList.remove('pf-backdrop-active');im.removeAttribute('src');});pfLastShot=null;pfFrameShot();}
+  function pfFrameShot(){const el=pfFrameTools.querySelector('.pf-frame-shot');el.hidden=!pfFramePrefs.shot||!pfLastShot;el.querySelector('small').textContent=pfLastShot?.label||'';el.querySelector('b').textContent=pfLastShot?.date||'';}
+  function pfUpdateBackdrop(img,p){
+    const src=img.currentSrc||img.src;if(!src)return;
+    const active=pfBackdropLayers[pfBackdropIndex];
+    if(active.getAttribute('src')!==src){const next=1-pfBackdropIndex,layer=pfBackdropLayers[next];layer.onload=()=>{if(layer.getAttribute('src')!==src)return;pfBackdropLayers[pfBackdropIndex].classList.remove('pf-backdrop-active');pfBackdropIndex=next;layer.classList.add('pf-backdrop-active');};layer.src=src;}
+    pfLastShot=pfShotInfo(p);pfFrameShot();
+  }
+  function pfFrameVisuals(){
+    pfFrameDialog.dataset.pfFill=pfFramePrefs.fill;
+    pfFrameTools.querySelector('.pf-frame-time').hidden=!pfFramePrefs.clock;
+    pfWeatherBox.hidden=!pfFramePrefs.weather;pfFrameShot();applyWorkspaceZoom();
+  }
+  function pfFrameTick(){const now=new Date(),time=pfFrameTools.querySelector('.pf-frame-time');time.querySelector('strong').textContent=now.toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'});time.querySelector('span').textContent=now.toLocaleDateString('ru-RU',{weekday:'long',day:'numeric',month:'long'});}
+  function pfFrameStep(step){const n=viewerPhotos.length;if(n>1)openViewer((state.activeIndex+step+n)%n);}
+  function pfFrameSchedule(){clearInterval(pfFrameTimer);pfFrameTimer=null;if(pfFramePlaying&&pfFrameDialog.classList.contains('pf-frame-mode')&&pfFrameSettings.hidden&&viewerPhotos.length>1)pfFrameTimer=setInterval(()=>pfFrameStep(1),pfFramePrefs.seconds*1000);}
   function pfFramePlay(on){pfFramePlaying=on;const b=pfFrameTools.querySelector('[data-frame="play"]');b.textContent=on?'Ⅱ':'▶';b.setAttribute('aria-label',on?'Пауза':'Воспроизвести');pfFrameSchedule();}
-  function pfFrameReveal(){if(!pfFrameDialog.classList.contains('pf-frame-mode'))return;pfFrameDialog.classList.remove('pf-frame-idle');clearTimeout(pfFrameHide);pfFrameHide=setTimeout(()=>{if(!pfFrameTools.querySelector('.pf-frame-capsule').contains(document.activeElement))pfFrameDialog.classList.add('pf-frame-idle');},3000);}
-  function pfFrameStop(){clearInterval(pfFrameTimer);clearInterval(pfFrameClock);clearTimeout(pfFrameHide);pfFrameTimer=pfFrameClock=pfFrameHide=null;pfFramePlaying=false;pfFrameDialog.classList.remove('pf-frame-mode','pf-frame-idle','immersive');pfFrameTools.hidden=true;$('#vw-full').setAttribute('aria-pressed','false');}
-  async function pfFrameExit(){pfFrameStop();if(document.fullscreenElement===pfFrameDialog)try{await document.exitFullscreen()}catch(_){}if(pfFrameDialog.open)requestAnimationFrame(()=>{applyWorkspaceZoom();renderCoverFlow();$('#vw-full').focus({preventScroll:true});});}
+  function pfFrameReveal(){if(!pfFrameDialog.classList.contains('pf-frame-mode'))return;pfFrameDialog.classList.remove('pf-frame-idle');clearTimeout(pfFrameHide);pfFrameHide=setTimeout(()=>{if(pfFrameSettings.hidden&&!pfFrameTools.querySelector('.pf-frame-capsule').contains(document.activeElement))pfFrameDialog.classList.add('pf-frame-idle');},3000);}
+  function pfFrameSourceList(){
+    const select=pfFrameSettings.querySelector('[data-pref="source"]'),choices=[['current','Текущая подборка'],['all','Все фотографии'],['favorites','Избранное'],...state.albums.map(a=>['album:'+String(albumId(a)),albumName(a)])];
+    select.replaceChildren(...choices.map(([value,label])=>{const o=document.createElement('option');o.value=value;o.textContent=label;return o;}));
+    if(!choices.some(([key])=>key===pfFramePrefs.source))pfFramePrefs.source='current';
+    for(const input of pfFrameSettings.querySelectorAll('[data-pref]')){const key=input.dataset.pref;if(input.type==='checkbox')input.checked=pfFramePrefs[key];else input.value=String(pfFramePrefs[key]);}
+    pfFrameSettings.querySelector('.pf-location-status').textContent=pfFramePrefs.place?.name||'Город не выбран';
+  }
+  function pfFrameApplySource(){
+    if(!pfFrameOrigin)return;
+    const selected=currentViewerPhoto(),source=pfFramePrefs.source;
+    let photos=source==='all'?state.photos:source==='favorites'?state.photos.filter(p=>p.favorite===true):source.startsWith('album:')?state.photos.filter(p=>state.albumMembership.get(source.slice(6))?.has(p.photo_uid)):pfFrameOrigin.photos;
+    photos=photos.filter(p=>mediaKind(p)!=='video'&&previewSrc(p));
+    if(!photos.length){pfFrameSettings.querySelector('.pf-location-status').textContent='В выбранной подборке нет доступных снимков; оставлена предыдущая.';return false;}
+    photos=Array.from(photos);
+    if(pfFramePrefs.order==='shuffle'){for(let i=photos.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[photos[i],photos[j]]=[photos[j],photos[i]];}}
+    const idx=photos.findIndex(p=>p.photo_uid===selected?.photo_uid);
+    viewerPhotos=photos;openViewer(idx<0?0:idx);pfFrameSchedule();return true;
+  }
+  function pfFrameRestoreSource(){if(!pfFrameOrigin)return;const snap=pfFrameOrigin,uid=currentViewerPhoto()?.photo_uid;viewerPhotos=snap.photos;state.activeIndex=Math.max(0,viewerPhotos.findIndex(p=>p.photo_uid===uid));if(!viewerPhotos.some(p=>p.photo_uid===uid))state.activeIndex=snap.index;pfFrameOrigin=null;}
+  function pfFrameStop(){clearInterval(pfFrameTimer);clearInterval(pfFrameClock);clearInterval(pfWeatherTimer);clearTimeout(pfFrameHide);pfFrameTimer=pfFrameClock=pfFrameHide=pfWeatherTimer=null;pfWeatherSeq++;pfPlaceSeq++;pfWeatherAbort?.abort();pfWeatherAbort=null;pfFramePlaying=false;pfFrameDialog.classList.remove('pf-frame-mode','pf-frame-idle','immersive');pfFrameTools.hidden=true;pfFrameSettings.hidden=true;pfFrameRestoreSource();$('#vw-full').setAttribute('aria-pressed','false');}
+  async function pfFrameExit(){pfFrameStop();if(document.fullscreenElement===pfFrameDialog)try{await document.exitFullscreen()}catch(_){}if(pfFrameDialog.open){openViewer(state.activeIndex);requestAnimationFrame(()=>{$('#vw-full').focus({preventScroll:true});});}}
+  function pfPlaceKey(p){return p?String(p.lat)+','+String(p.lon):'';}
+  function pfWeatherPaint(cache,stale=false,message=''){
+    const main=pfWeatherBox.querySelector('b'),next=pfWeatherBox.querySelector('small'),source=pfWeatherBox.querySelector('.pf-weather-source');
+    const place=pfFramePrefs.place;
+    main.textContent=cache?cache.summary.current:message||(place?'Загрузка погоды…':'Выберите город в настройках');
+    next.textContent=cache&&!stale?cache.summary.next||'':'';
+    next.hidden=!next.textContent;
+    source.textContent=cache?(place?.name||'')+' · Open-Meteo'+(stale?' · данные от '+new Date(cache.at).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'}):''):'';
+  }
+  async function pfWeatherUpdate(){
+    if(!pfFramePrefs.weather||!pfFrameDialog.classList.contains('pf-frame-mode'))return;
+    const place=pfFramePrefs.place,key=pfPlaceKey(place);
+    const cached=pfRead(pfWeatherKey,null),cache=cached?.key===key&&cached.summary&&Number.isFinite(cached.at)?cached:null;
+    if(!pfValidPlace(place)){pfWeatherPaint(null,false,'Выберите город в настройках');return;}
+    if(cache&&Date.now()-cache.at<1800000){pfWeatherPaint(cache);return;}
+    pfWeatherPaint(cache,true);
+    const seq=++pfWeatherSeq;pfWeatherAbort?.abort();const controller=new AbortController();pfWeatherAbort=controller;const timer=setTimeout(()=>controller.abort(),12000);
+    try{
+      const url=new URL('https://api.open-meteo.com/v1/forecast');url.search=new URLSearchParams({latitude:String(place.lat),longitude:String(place.lon),current:'temperature_2m,weather_code',hourly:'temperature_2m,weather_code',timezone:'auto',forecast_days:'2'});
+      const response=await fetch(url.href,{signal:controller.signal,cache:'no-store'});if(!response.ok)throw Error('HTTP '+response.status);
+      const summary=pfWeatherSummary(await response.json());
+      if(seq!==pfWeatherSeq||key!==pfPlaceKey(pfFramePrefs.place))return;
+      const value={key,at:Date.now(),summary};pfWrite(pfWeatherKey,value);pfWeatherPaint(value);
+    }catch(_){if(seq===pfWeatherSeq)pfWeatherPaint(cache,true,'Погода недоступна');}finally{clearTimeout(timer);if(pfWeatherAbort===controller)pfWeatherAbort=null;}
+  }
+  function pfSelectPlace(place,mode){
+    if(!pfValidPlace(place))return;
+    pfWeatherSeq++;pfWeatherAbort?.abort();pfFramePrefs.place=place;pfFramePrefs.locationMode=mode;pfWrite(pfFrameKey,pfFramePrefs);pfFrameSettings.querySelector('.pf-location-status').textContent=place.name;pfFrameSettings.querySelector('.pf-city-results').replaceChildren();pfWeatherUpdate();
+  }
+  function pfAutoPlace(){
+    const msg=pfFrameSettings.querySelector('.pf-location-status'),seq=++pfPlaceSeq;
+    if(!navigator.geolocation){msg.textContent='Автоопределение недоступно. Выберите город вручную.';return;}
+    msg.textContent='Ожидается разрешение на местоположение…';
+    navigator.geolocation.getCurrentPosition(pos=>{if(seq!==pfPlaceSeq)return;pfSelectPlace({name:'Текущее местоположение',lat:Math.round(pos.coords.latitude*100)/100,lon:Math.round(pos.coords.longitude*100)/100},'auto');},()=>{if(seq===pfPlaceSeq)msg.textContent='Местоположение недоступно. Выберите город вручную.';},{enableHighAccuracy:false,timeout:10000,maximumAge:1800000});
+  }
+  pfFrameSettings.querySelector('.pf-city-search').addEventListener('submit',async e=>{
+    e.preventDefault();const q=e.currentTarget.querySelector('input').value.trim(),list=pfFrameSettings.querySelector('.pf-city-results'),msg=pfFrameSettings.querySelector('.pf-location-status'),seq=++pfPlaceSeq;
+    if(q.length<2){msg.textContent='Введите не менее двух букв';return;}
+    list.replaceChildren();msg.textContent='Поиск…';
+    const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),12000);
+    try{const u=new URL('https://geocoding-api.open-meteo.com/v1/search');u.search=new URLSearchParams({name:q,count:'5',language:'ru',format:'json'});const response=await fetch(u.href,{signal:controller.signal});if(!response.ok)throw Error('HTTP '+response.status);const data=await response.json();if(seq!==pfPlaceSeq)return;
+      const places=(data.results||[]).filter(p=>Number.isFinite(p.latitude)&&Number.isFinite(p.longitude));
+      msg.textContent=places.length?'Выберите нужный город':'Город не найден';
+      for(const p of places){const b=document.createElement('button');b.type='button';b.textContent=[p.name,p.admin1,p.country].filter(Boolean).join(', ');b.onclick=()=>pfSelectPlace({name:b.textContent,lat:Math.round(p.latitude*100)/100,lon:Math.round(p.longitude*100)/100},'manual');list.append(b);}
+    }catch(_){if(seq===pfPlaceSeq)msg.textContent='Поиск города недоступен';}finally{clearTimeout(timer);}
+  });
   async function pfFrameEnter(){
     if(!viewerPhotos.length)return;
     if(document.activeElement instanceof HTMLElement)document.activeElement.blur();
+    pfFrameOrigin={photos:viewerPhotos,index:state.activeIndex};
     $('#vw-inspector').hidden=true;$('#viewer-details').hidden=true;$('#vw-info').setAttribute('aria-pressed','false');$('#vw-album-pop').hidden=true;$('#vw-album').setAttribute('aria-expanded','false');
-    resetViewerZoom();$('#vw-range').value=100;
-    pfFrameDialog.classList.add('pf-frame-mode','immersive');pfFrameTools.hidden=false;$('#vw-full').setAttribute('aria-pressed','true');pfFrameTick();clearInterval(pfFrameClock);pfFrameClock=setInterval(pfFrameTick,15000);pfFramePlay(true);pfFrameReveal();
+    resetViewerZoom();$('#vw-range').value=100;pfFrameDialog.classList.add('pf-frame-mode','immersive');pfFrameTools.hidden=false;$('#vw-full').setAttribute('aria-pressed','true');pfFrameSourceList();pfFrameVisuals();pfFrameTick();
+    pfFrameApplySource();clearInterval(pfFrameClock);pfFrameClock=setInterval(pfFrameTick,15000);pfFramePlay(true);pfFrameReveal();
+    pfWeatherUpdate();clearInterval(pfWeatherTimer);pfWeatherTimer=setInterval(pfWeatherUpdate,1800000);
+    if(pfFramePrefs.weather&&pfFramePrefs.locationMode==='auto'&&navigator.permissions?.query)navigator.permissions.query({name:'geolocation'}).then(p=>{if(p.state==='granted'&&pfFrameDialog.classList.contains('pf-frame-mode'))pfAutoPlace();}).catch(()=>{});
     requestAnimationFrame(applyWorkspaceZoom);
     if(!document.fullscreenElement&&pfFrameDialog.requestFullscreen)try{await pfFrameDialog.requestFullscreen()}catch(_){}
     requestAnimationFrame(applyWorkspaceZoom);
   }
-  pfFrameTools.addEventListener('click',e=>{const action=e.target.closest('[data-frame]')?.dataset.frame;if(!action)return;if(action==='exit'){pfFrameExit();return;}if(action==='play')pfFramePlay(!pfFramePlaying);else{pfFrameStep(action==='prev'?-1:1);pfFrameSchedule();}e.target.blur();pfFrameReveal();});
-  pfFrameDialog.addEventListener('pointermove',pfFrameReveal,{passive:true});
-  pfFrameTools.addEventListener('focusin',pfFrameReveal);
+  function pfFrameCloseSettings(){pfFrameSettings.hidden=true;pfFrameSchedule();pfFrameReveal();}
+  pfFrameSettings.addEventListener('change',e=>{
+    const input=e.target,key=input.dataset.pref;if(!key||!Object.prototype.hasOwnProperty.call(pfFramePrefs,key))return;
+    const before=pfFramePrefs[key];pfFramePrefs[key]=input.type==='checkbox'?input.checked:key==='seconds'?Number(input.value):input.value;
+    if((key==='source'||key==='order')&&!pfFrameApplySource()){pfFramePrefs[key]=before;input.value=String(before);}
+    pfWrite(pfFrameKey,pfFramePrefs);pfFrameVisuals();pfFrameSchedule();if(key==='weather'){if(pfFramePrefs.weather)pfWeatherUpdate();else{pfWeatherSeq++;pfWeatherAbort?.abort();}}
+  });
+  pfFrameTools.addEventListener('click',e=>{
+    const action=e.target.closest('[data-frame]')?.dataset.frame;if(!action)return;
+    if(action==='exit'){pfFrameExit();return;}
+    if(action==='settings'){pfFrameSourceList();pfFrameSettings.hidden=false;pfFrameSchedule();}
+    else if(action==='done')pfFrameCloseSettings();
+    else if(action==='auto')pfAutoPlace();
+    else if(action==='clear-location'){pfPlaceSeq++;pfWeatherSeq++;pfWeatherAbort?.abort();pfFramePrefs.place=null;pfFramePrefs.locationMode='manual';pfWrite(pfFrameKey,pfFramePrefs);try{localStorage.removeItem(pfWeatherKey)}catch(_){}pfFrameSourceList();pfWeatherPaint(null,false,'Выберите город в настройках');}
+    else if(action==='play')pfFramePlay(!pfFramePlaying);
+    else if(action==='prev'||action==='next'){pfFrameStep(action==='prev'?-1:1);pfFrameSchedule();}
+    if(action!=='settings'&&action!=='auto')e.target.blur();pfFrameReveal();
+  });
+  pfFrameDialog.addEventListener('pointermove',pfFrameReveal,{passive:true});pfFrameTools.addEventListener('focusin',pfFrameReveal);
   new ResizeObserver(()=>{if(pfFrameDialog.open){applyWorkspaceZoom();for(const b of $('#cover-flow').children)pfSizeCover(b);}}).observe(pfFrameDialog.querySelector('.vw-body'));
 
 
@@ -1303,7 +1546,7 @@ function refreshWorkspace(){renderCoverFlow();const p=currentViewerPhoto();$('#v
   $('#vw-album').onclick=()=>{const a=$('#vw-album-pop');a.hidden=!a.hidden;$('#vw-album').setAttribute('aria-expanded',String(!a.hidden));};
   $('#vw-film').onclick=()=>{const a=$('#vw-filmstrip');a.hidden=!a.hidden;$('#vw-film').setAttribute('aria-pressed',String(!a.hidden));requestAnimationFrame(applyWorkspaceZoom);};
   $('#vw-full').onclick=()=>pfFrameDialog.classList.contains('pf-frame-mode')?pfFrameExit():pfFrameEnter();
-  document.addEventListener('fullscreenchange',()=>{if(!document.fullscreenElement&&pfFrameDialog.classList.contains('pf-frame-mode')){pfFrameStop();requestAnimationFrame(()=>{applyWorkspaceZoom();renderCoverFlow();});}else requestAnimationFrame(applyWorkspaceZoom);});
+  document.addEventListener('fullscreenchange',()=>{if(!document.fullscreenElement&&pfFrameDialog.classList.contains('pf-frame-mode')){pfFrameStop();if(pfFrameDialog.open)openViewer(state.activeIndex);}else requestAnimationFrame(applyWorkspaceZoom);});
   $('#vw-fav').onclick=async()=>{const p=currentViewerPhoto(),b=$('#vw-fav');if(!p)return;b.disabled=true;try{const next=!p.favorite,r=await fetch(api(`/api/v1/photos/${encodeURIComponent(p.photo_uid)}/favorite`),{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({favorite:next})});if(!r.ok)throw Error('HTTP '+r.status);pfFavoriteHeart(p,next);}catch(e){$('#viewer-status').textContent='Не удалось сохранить избранное: '+e.message;}finally{b.disabled=false;}};
   const ws=$('#viewer-stage');let drag=null;ws.addEventListener('pointerdown',e=>{if(!ws.classList.contains('zoomed'))return;drag=[e.clientX,e.clientY,ws.scrollLeft,ws.scrollTop];ws.setPointerCapture(e.pointerId);});ws.addEventListener('pointermove',e=>{if(drag){ws.scrollLeft=drag[2]+drag[0]-e.clientX;ws.scrollTop=drag[3]+drag[1]-e.clientY;}});ws.addEventListener('pointerup',()=>drag=null);ws.addEventListener('pointercancel',()=>drag=null);ws.addEventListener('wheel',e=>{if(!e.ctrlKey)return;e.preventDefault();const r=$('#vw-range');r.value=Number(r.value)+(e.deltaY<0?3:-3);applyWorkspaceZoom();},{passive:false});new ResizeObserver(()=>{if($('#viewer').open)applyWorkspaceZoom();}).observe(ws);
   document.querySelectorAll('.nav-item').forEach(b=>b.addEventListener('click',()=>setView(b.dataset.view)));
@@ -1339,7 +1582,7 @@ function refreshWorkspace(){renderCoverFlow();const p=currentViewerPhoto();$('#v
   let autostart=false;$('#autostart-button').addEventListener('click',async e=>{const button=e.currentTarget;button.disabled=true;try{await invoke('set_autostart',{enabled:!autostart});autostart=!autostart;button.setAttribute('aria-pressed',String(autostart));button.textContent=autostart?'Отключить автозапуск':'Включить автозапуск';}catch(err){setError(err.message||String(err));}finally{button.disabled=false;}});
   document.body.classList.add('dark');
   const closeViewer=()=>{
-    const dialog=$('#viewer');if(!dialog.open)return;viewerSequence++;pfFrameStop();
+    const dialog=$('#viewer');if(!dialog.open)return;viewerSequence++;pfFrameStop();pfClearBackdrop();dialog.querySelectorAll('.pf-flow-ghost').forEach(el=>el.remove());
     const image=$('#viewer-stage #viewer-image');
     const target=grid.querySelector(`.photo-card[data-index="${state.activeIndex}"] [data-open-photo]`)||viewerTrigger;
     const from=image?.getBoundingClientRect(),to=target?.querySelector('img')?.getBoundingClientRect();
@@ -1355,7 +1598,8 @@ function refreshWorkspace(){renderCoverFlow();const p=currentViewerPhoto();$('#v
   $('#viewer-next').addEventListener('click',()=>openViewer(state.activeIndex+1));
   document.addEventListener('keydown',e=>{
     if($('#viewer').open){
-      if(e.key==='Escape'){e.preventDefault();if(!$('#vw-album-pop').hidden){$('#vw-album-pop').hidden=true;$('#vw-album').setAttribute('aria-expanded','false');return;}if($('#viewer').classList.contains('pf-frame-mode')){pfFrameExit();return;}closeViewer();}
+      if(e.key==='Escape'){e.preventDefault();if(!$('#vw-album-pop').hidden){$('#vw-album-pop').hidden=true;$('#vw-album').setAttribute('aria-expanded','false');return;}if($('#viewer').classList.contains('pf-frame-mode')){if(!pfFrameSettings.hidden){pfFrameCloseSettings();return;}pfFrameExit();return;}closeViewer();}
+      else if(pfFrameDialog.classList.contains('pf-frame-mode')&&!pfFrameSettings.hidden){return;}
       else if(!e.target.closest('input,select,textarea,button')&&e.code==='Space'){e.preventDefault();if(pfFrameDialog.classList.contains('pf-frame-mode')){pfFramePlay(!pfFramePlaying);pfFrameReveal();}else closeViewer();}
       else if(!e.target.closest('input,select,textarea')&&(e.key==='ArrowLeft'||e.key==='ArrowRight')&&!$('#viewer-stage').classList.contains('zoomed')){
         e.preventDefault();const step=e.key==='ArrowLeft'?-1:1;if(pfFrameDialog.classList.contains('pf-frame-mode')){pfFrameStep(step);pfFrameSchedule();pfFrameReveal();}else openViewer(state.activeIndex+step);
