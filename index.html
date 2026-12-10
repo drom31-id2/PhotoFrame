@@ -605,7 +605,7 @@ body[data-pf-palette="retro"] #viewer{--pf-flow-base:#514033;--pf-flow-rim:#e7c8
 #viewer .cover-side::after{box-shadow:inset 0 1px 2px #fff9,inset 0 -1px 2px color-mix(in srgb,var(--pf-flow-rim) 38%,transparent)!important}
 #viewer.pf-frame-mode{grid-template-rows:minmax(0,1fr)!important;background:#141210!important}
 #viewer.pf-frame-mode .vw-bar,#viewer.pf-frame-mode .vw-footer,#viewer.pf-frame-mode #cover-flow,#viewer.pf-frame-mode #vw-inspector,#viewer.pf-frame-mode #vw-album-pop{display:none!important}
-#viewer.pf-frame-mode .vw-body{background:#141210!important;width:100%;height:100%;min-height:0}
+#viewer.pf-frame-mode .vw-body,body[data-pf-palette="retro"] #viewer.pf-frame-mode .vw-body{background:#141210!important;width:100%;height:100%;min-height:0}
 #viewer.pf-frame-mode #viewer-stage{flex:1!important;width:100%!important;overflow:hidden!important;background:transparent!important;display:grid!important;place-items:center}
 #viewer.pf-frame-mode #viewer-stage img{border-radius:0!important;box-shadow:none!important}
 .pf-frame-tools[hidden]{display:none!important}
@@ -1136,7 +1136,7 @@ window.fetch=async (url,opt={})=>{
       img.onload=()=>{
         if(seq!==viewerSequence)return;
         if(!full&&stage.dataset.mode==='original')return;
-        const first=!stage.querySelector('img');stage.replaceChildren(img);applyWorkspaceZoom();stage.dataset.mode=full?'original':'preview';if(first&&!reducedMotion()){const r=img.getBoundingClientRect();if(origin&&r.width&&r.height){img.animate([{transform:`translate(${origin.left+origin.width/2-r.left-r.width/2}px,${origin.top+origin.height/2-r.top-r.height/2}px) scale(${origin.width/r.width},${origin.height/r.height})`,opacity:.7},{transform:'none',opacity:1}],{duration:420,easing:'cubic-bezier(.2,.8,.2,1)'});}else if(direction)img.animate([{transform:`translateX(${direction*32}px)`,opacity:.45},{transform:'none',opacity:1}],{duration:260,easing:'ease-out'});}
+        const frame=dialog.classList.contains('pf-frame-mode'),first=!stage.querySelector('img'),frameFirst=frame&&stage.dataset.frameShown!==String(seq);stage.replaceChildren(img);applyWorkspaceZoom();stage.dataset.mode=full?'original':'preview';if(frameFirst){stage.dataset.frameShown=String(seq);if(!reducedMotion())img.animate([{opacity:0},{opacity:1}],{duration:480,easing:'ease-in-out'});}else if(!frame&&first&&!reducedMotion()){const r=img.getBoundingClientRect();if(origin&&r.width&&r.height){img.animate([{transform:`translate(${origin.left+origin.width/2-r.left-r.width/2}px,${origin.top+origin.height/2-r.top-r.height/2}px) scale(${origin.width/r.width},${origin.height/r.height})`,opacity:.7},{transform:'none',opacity:1}],{duration:420,easing:'cubic-bezier(.2,.8,.2,1)'});}else if(direction)img.animate([{transform:`translateX(${direction*32}px)`,opacity:.45},{transform:'none',opacity:1}],{duration:260,easing:'ease-out'});}
         if(full){status.textContent=`Оригинал · ${img.naturalWidth} × ${img.naturalHeight}`;zoom.hidden=false;}
         else if(!original||stage.dataset.failed==='true')status.textContent='Доступна только миниатюра.';
       };
@@ -1147,7 +1147,7 @@ window.fetch=async (url,opt={})=>{
       };
       img.src=src;
     };
-    stage.replaceChildren();stage.dataset.mode='';stage.dataset.failed='';
+    if(!dialog.classList.contains('pf-frame-mode')||!preview&&!original)stage.replaceChildren();stage.dataset.mode='';stage.dataset.failed='';
     status.textContent=original?'Загрузка оригинала…':preview?'Загрузка миниатюры…':mediaKind(p)==='video'?'Воспроизведение видео здесь недоступно.':'Для этого формата нет доступного изображения.';
     if(preview)install(preview,original===preview);
     if(original&&original!==preview)install(original,true);else if(original===preview&&original){stage.dataset.mode="";}
@@ -1260,6 +1260,7 @@ window.fetch=async (url,opt={})=>{
   async function pfFrameExit(){pfFrameStop();if(document.fullscreenElement===pfFrameDialog)try{await document.exitFullscreen()}catch(_){}if(pfFrameDialog.open)requestAnimationFrame(()=>{applyWorkspaceZoom();renderCoverFlow();$('#vw-full').focus({preventScroll:true});});}
   async function pfFrameEnter(){
     if(!viewerPhotos.length)return;
+    if(document.activeElement instanceof HTMLElement)document.activeElement.blur();
     $('#vw-inspector').hidden=true;$('#viewer-details').hidden=true;$('#vw-info').setAttribute('aria-pressed','false');$('#vw-album-pop').hidden=true;$('#vw-album').setAttribute('aria-expanded','false');
     resetViewerZoom();$('#vw-range').value=100;
     pfFrameDialog.classList.add('pf-frame-mode','immersive');pfFrameTools.hidden=false;$('#vw-full').setAttribute('aria-pressed','true');pfFrameTick();clearInterval(pfFrameClock);pfFrameClock=setInterval(pfFrameTick,15000);pfFramePlay(true);pfFrameReveal();
