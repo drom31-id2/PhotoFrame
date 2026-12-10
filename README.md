@@ -16,4 +16,4 @@ Do **not** commit real photos, personal file paths, EXIF GPS information, authen
 Dark Lavender Glass; horizontal text-only primary navigation; justified library layout; two-mode gallery/virtual photo desk; volumetric frosted glass folders with covers; central sharp spatial viewer with progressively frosted sides; accessible, keyboard-friendly controls. Protect original photos and the existing desktop implementation.
 
 ## Status
-Repository initialization only. The interactive `index.html` has **not** been uploaded or published yet. Do not treat this README as an accepted build.
+Full standalone interactive prototype migrated from `PhotoFrame_Interactive.html`. All 80 sample items remain, with synthetic landscape illustrations replacing embedded raster images; no actual photo library is connected. Native desktop operations remain mock-only or unavailable in the browser. The repository retains the original UI's mock API, navigation, photo desk and gallery, and adds layered glass album covers and the spatial-viewer materials. JavaScript syntax validated before commit; browser acceptance testing remains open. See GitHub Actions for deployment status.
