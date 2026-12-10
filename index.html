@@ -613,9 +613,13 @@ body[data-pf-palette="retro"] #viewer{--pf-flow-base:#31514D;--pf-flow-rim:#c4dd
 .pf-frame-clock{position:absolute;top:24px;left:28px;display:grid;gap:4px}
 .pf-frame-clock strong{font-size:clamp(28px,5vw,56px);font-weight:300;line-height:1.05;font-variant-numeric:tabular-nums}
 .pf-frame-clock span{font-size:15px;opacity:.85}
-.pf-frame-capsule{pointer-events:auto;position:absolute;bottom:28px;left:50%;transform:translateX(-50%);display:flex;gap:6px;align-items:center;padding:5px;border:1px solid #fff4;border-radius:999px;background:#28221f99;backdrop-filter:blur(20px);transition:opacity .2s,transform .2s}
-#viewer .pf-frame-capsule button{width:44px;height:44px;border-radius:999px!important;color:white!important;font:25px/1 system-ui;background:transparent!important}
-#viewer .pf-frame-capsule button:hover,#viewer .pf-frame-capsule button:focus-visible{background:#ffffff26!important}
+.pf-frame-capsule{--pf-capsule-color:34,34,34;pointer-events:auto;position:absolute;bottom:30px;left:50%;transform:translateX(-50%);display:grid;grid-template-columns:repeat(5,44px);gap:4px;align-items:center;justify-items:center;box-sizing:border-box;width:max-content;max-width:calc(100% - 16px);padding:6px;border:1px solid #ffffff36;border-radius:999px;background:rgba(var(--pf-capsule-color),.94);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);box-shadow:inset 0 1px 0 #ffffff20,0 6px 24px #0003;text-shadow:none;transition:opacity .2s,transform .2s,background-color .45s ease}
+#viewer .pf-frame-capsule button{display:grid!important;place-items:center!important;box-sizing:border-box!important;width:44px!important;height:44px!important;min-width:44px!important;min-height:44px!important;max-width:44px!important;max-height:44px!important;margin:0!important;padding:0!important;border:1px solid transparent!important;border-radius:50%!important;color:#fff!important;background:transparent!important;box-shadow:none!important;text-shadow:none!important;line-height:1!important;transition:background .16s ease,transform .16s ease}
+#viewer .pf-frame-capsule button svg{display:block!important;box-sizing:border-box!important;width:22px!important;height:22px!important;min-width:22px!important;min-height:22px!important;margin:0!important;padding:0!important;pointer-events:none;overflow:visible}
+#viewer .pf-frame-capsule button:hover,#viewer .pf-frame-capsule button:focus-visible{background:#ffffff28!important}
+#viewer .pf-frame-capsule button:focus-visible{outline:2px solid #fff;outline-offset:1px}
+#viewer .pf-frame-capsule button:active{transform:scale(.94)}
+@media(max-width:280px){.pf-frame-capsule{grid-template-columns:repeat(5,36px);gap:2px;padding:4px}#viewer .pf-frame-capsule button{width:36px!important;height:36px!important;min-width:36px!important;min-height:36px!important;max-width:36px!important;max-height:36px!important}}
 #viewer.pf-frame-idle .pf-frame-capsule{opacity:0;pointer-events:none;transform:translate(-50%,8px)}
 @media(prefers-reduced-motion:reduce){.pf-frame-capsule{transition:none!important}}
 </style>
@@ -654,7 +658,7 @@ body .v18-albums .pf-cover-stack,body .desk-tray .desk-folder .pf-cover-stack{to
 .desk-tray .desk-head{display:flex!important;flex-wrap:wrap!important;align-items:center!important;gap:6px!important}
 .desk-tray .desk-head>strong{flex-basis:100%}
 .desk-tray .desk-head>button{display:inline-flex!important;align-items:center;justify-content:center;line-height:1.2!important}
-#viewer .pf-frame-capsule button{display:inline-flex!important;align-items:center!important;justify-content:center!important;padding:0!important;line-height:1!important}
+
 .sidebar .brand:focus-visible{outline:2px solid var(--accent);outline-offset:4px;border-radius:20px}
 </style>
 <style id="pf-grillme-viewer-frame">
@@ -694,7 +698,7 @@ body[data-pf-palette="retro"] #viewer.pf-frame-mode .vw-body{background:#152626!
 .pf-frame-shot{position:absolute;right:32px;bottom:34px;text-align:right;display:grid;gap:6px;max-width:34vw}
 .pf-frame-shot small{font-size:clamp(10px,1vw,13px);opacity:.72}
 .pf-frame-shot b{font-size:clamp(14px,1.6vw,22px);font-weight:500}
-.pf-frame-capsule{bottom:30px;background:#152626b8!important;border:1px solid #d6e8df44}
+
 .pf-frame-settings{pointer-events:auto;position:absolute;right:24px;top:24px;bottom:auto;max-height:calc(100% - 48px);overflow:auto;width:min(420px,calc(100% - 48px));padding:20px;box-sizing:border-box;display:grid;gap:12px;border:1px solid #c0dace44;border-radius:22px;background:#203737f5;color:#e5f0ed;box-shadow:0 15px 40px #0005;text-shadow:none}
 .pf-frame-settings header{display:flex;align-items:center;justify-content:space-between}.pf-frame-source-status{font-size:12px;color:#F1D49A}.pf-frame-source-status:empty{display:none}
 .pf-frame-settings h2{margin:0;font-size:20px}
@@ -1459,20 +1463,40 @@ window.fetch=async (url,opt={})=>{
   function pfValidPlace(p){return !!(p&&typeof p.name==='string'&&Number.isFinite(p.lat)&&Number.isFinite(p.lon)&&Math.abs(p.lat)<=90&&Math.abs(p.lon)<=180);}
   const pfFramePrefs={source:typeof savedFrame.source==='string'?savedFrame.source:'current',seconds:[5,10,15,20,30,60].includes(savedFrame.seconds)?savedFrame.seconds:10,order:savedFrame.order==='shuffle'?'shuffle':'sequence',fill:['adaptive','contain','cover'].includes(savedFrame.fill)?savedFrame.fill:'adaptive',clock:savedFrame.clock!==false,weather:savedFrame.weather!==false,shot:savedFrame.shot!==false,place:pfValidPlace(savedFrame.place)?savedFrame.place:null,locationMode:savedFrame.locationMode==='auto'?'auto':'manual'};
   const pfFrameTools=document.createElement('div');pfFrameTools.className='pf-frame-tools';pfFrameTools.hidden=true;
-  pfFrameTools.innerHTML='<div class="pf-frame-clock"><div class="pf-frame-time"><strong></strong><span></span></div><div class="pf-frame-weather"><b></b><small></small><small class="pf-weather-source"></small></div></div><div class="pf-frame-shot"><small></small><b></b></div><div class="pf-frame-capsule" role="group" aria-label="Управление фоторамкой"><button type="button" data-frame="prev" aria-label="Предыдущий кадр">‹</button><button type="button" data-frame="play" aria-label="Пауза">Ⅱ</button><button type="button" data-frame="next" aria-label="Следующий кадр">›</button><button type="button" data-frame="settings" aria-label="Настройки фоторамки">⚙</button><button type="button" data-frame="exit" aria-label="Выйти из фоторамки">×</button></div><section class="pf-frame-settings" hidden role="dialog" aria-label="Настройки фоторамки"><header><h2>Фоторамка</h2><button type="button" data-frame="done" aria-label="Закрыть настройки">×</button></header><label>Источник<select data-pref="source"></select></label><small class="pf-frame-source-status" role="status"></small><label>Интервал<select data-pref="seconds"><option value="5">5 секунд</option><option value="10">10 секунд</option><option value="15">15 секунд</option><option value="20">20 секунд</option><option value="30">30 секунд</option><option value="60">1 минута</option></select></label><label>Порядок<select data-pref="order"><option value="sequence">По порядку</option><option value="shuffle">Случайный</option></select></label><label>Заполнение<select data-pref="fill"><option value="adaptive">Адаптивное</option><option value="contain">Вписать</option><option value="cover">Заполнить с обрезкой</option></select></label><label>Часы и дата<input type="checkbox" data-pref="clock"></label><label>Погода<input type="checkbox" data-pref="weather"></label><label>Дата съёмки<input type="checkbox" data-pref="shot"></label><div class="pf-frame-location"><strong>Город для погоды</strong><small>Выбранный город или округлённые координаты передаются Open-Meteo. Фотографии и EXIF не передаются.</small><button type="button" data-frame="auto">Определить автоматически</button><form class="pf-city-search"><input type="search" aria-label="Название города" placeholder="Название города" maxlength="100"><button type="submit">Найти</button></form><div class="pf-city-results"></div><small class="pf-location-status" role="status"></small><button type="button" data-frame="clear-location">Сбросить город</button></div></section>';
+  pfFrameTools.innerHTML='<div class="pf-frame-clock"><div class="pf-frame-time"><strong></strong><span></span></div><div class="pf-frame-weather"><b></b><small></small><small class="pf-weather-source"></small></div></div><div class="pf-frame-shot"><small></small><b></b></div><div class="pf-frame-capsule" role="group" aria-label="Управление фоторамкой"><button type="button" data-frame="prev" aria-label="Предыдущий кадр" title="Предыдущий кадр"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m15.5 5-7 7 7 7"/></svg></button><button type="button" data-frame="play" aria-label="Пауза" title="Пауза"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 5v14M15 5v14"/></svg></button><button type="button" data-frame="next" aria-label="Следующий кадр" title="Следующий кадр"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m8.5 5 7 7-7 7"/></svg></button><button type="button" data-frame="settings" aria-label="Настройки фоторамки" title="Настройки фоторамки"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.09a2 2 0 0 1 1 1.73v.5a2 2 0 0 1-1 1.74l-.15.08a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.38a2 2 0 0 0-.73-2.73l-.15-.09a2 2 0 0 1-1-1.73v-.5a2 2 0 0 1 1-1.74l.15-.08a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg></button><button type="button" data-frame="exit" aria-label="Выйти из фоторамки" title="Выйти из фоторамки"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div><section class="pf-frame-settings" hidden role="dialog" aria-label="Настройки фоторамки"><header><h2>Фоторамка</h2><button type="button" data-frame="done" aria-label="Закрыть настройки">×</button></header><label>Источник<select data-pref="source"></select></label><small class="pf-frame-source-status" role="status"></small><label>Интервал<select data-pref="seconds"><option value="5">5 секунд</option><option value="10">10 секунд</option><option value="15">15 секунд</option><option value="20">20 секунд</option><option value="30">30 секунд</option><option value="60">1 минута</option></select></label><label>Порядок<select data-pref="order"><option value="sequence">По порядку</option><option value="shuffle">Случайный</option></select></label><label>Заполнение<select data-pref="fill"><option value="adaptive">Адаптивное</option><option value="contain">Вписать</option><option value="cover">Заполнить с обрезкой</option></select></label><label>Часы и дата<input type="checkbox" data-pref="clock"></label><label>Погода<input type="checkbox" data-pref="weather"></label><label>Дата съёмки<input type="checkbox" data-pref="shot"></label><div class="pf-frame-location"><strong>Город для погоды</strong><small>Выбранный город или округлённые координаты передаются Open-Meteo. Фотографии и EXIF не передаются.</small><button type="button" data-frame="auto">Определить автоматически</button><form class="pf-city-search"><input type="search" aria-label="Название города" placeholder="Название города" maxlength="100"><button type="submit">Найти</button></form><div class="pf-city-results"></div><small class="pf-location-status" role="status"></small><button type="button" data-frame="clear-location">Сбросить город</button></div></section>';
   pfFrameDialog.append(pfFrameTools);
   const pfFrameSettings=pfFrameTools.querySelector('.pf-frame-settings'),pfWeatherBox=pfFrameTools.querySelector('.pf-frame-weather');
   const pfBackdrop=document.createElement('div');pfBackdrop.className='pf-photo-backdrop';pfBackdrop.setAttribute('aria-hidden','true');
   const pfBackdropLayers=[new Image(),new Image()];let pfBackdropIndex=0,pfBackdropSeq=0;
   for(const im of pfBackdropLayers){im.alt='';im.decoding='async';pfBackdrop.append(im);}
   pfFrameDialog.querySelector('.vw-body').prepend(pfBackdrop);
-  function pfClearBackdrop(){pfBackdropSeq++;pfBackdropLayers.forEach(im=>{im.onload=null;im.classList.remove('pf-backdrop-active');im.removeAttribute('src');});pfLastShot=null;pfFrameShot();}
+  function pfClearBackdrop(){pfFrameTint(null);pfBackdropSeq++;pfBackdropLayers.forEach(im=>{im.onload=null;im.classList.remove('pf-backdrop-active');im.removeAttribute('src');});pfLastShot=null;pfFrameShot();}
   function pfFrameShot(){const el=pfFrameTools.querySelector('.pf-frame-shot');el.hidden=!pfFramePrefs.shot||!pfLastShot;el.querySelector('small').textContent=pfLastShot?.label||'';el.querySelector('b').textContent=pfLastShot?.date||'';}
+  function pfCapsuleColor(data){
+    let r=0,g=0,b=0,w=0;
+    for(let i=0;i<data.length;i+=4){const a=data[i+3]/255;if(a<.1)continue;const lum=.2126*data[i]+.7152*data[i+1]+.0722*data[i+2];const weight=a*(.35+.65*Math.min(1,lum/75));r+=data[i]*weight;g+=data[i+1]*weight;b+=data[i+2]*weight;w+=weight;}
+    if(!w)return '34,34,34';
+    const avg=[r/w,g/w,b/w],gray=.2126*avg[0]+.7152*avg[1]+.0722*avg[2];
+    const muted=avg.map(v=>gray+(v-gray)*.72),peak=Math.max(...muted),scale=peak?Math.min(.6,88/peak):0;
+    return muted.map(v=>Math.round(20+v*scale*.72)).join(',');
+  }
+  function pfFrameTint(img){
+    const capsule=pfFrameTools.querySelector('.pf-frame-capsule');
+    let color='34,34,34';
+    if(img?.naturalWidth&&img?.naturalHeight){
+      try{const c=document.createElement('canvas');c.width=24;c.height=12;const ctx=c.getContext('2d',{willReadFrequently:true});if(ctx){
+        const x=img.naturalWidth*.2,y=img.naturalHeight*.55;
+        ctx.drawImage(img,x,y,img.naturalWidth*.6,img.naturalHeight*.45,0,0,24,12);
+        color=pfCapsuleColor(ctx.getImageData(0,0,24,12).data);
+      }}catch(_){}
+    }
+    capsule.style.setProperty('--pf-capsule-color',color);
+  }
   function pfUpdateBackdrop(img,p){
     const src=img.currentSrc||img.src;if(!src)return;
     const seq=++pfBackdropSeq,active=pfBackdropLayers[pfBackdropIndex];
     if(active.getAttribute('src')!==src){const next=1-pfBackdropIndex,layer=pfBackdropLayers[next];layer.onload=()=>{if(seq!==pfBackdropSeq||layer.getAttribute('src')!==src)return;pfBackdropLayers[pfBackdropIndex].classList.remove('pf-backdrop-active');pfBackdropIndex=next;layer.classList.add('pf-backdrop-active');};layer.src=src;}else{pfBackdropLayers[1-pfBackdropIndex].onload=null;}
-    pfLastShot=pfShotInfo(p);pfFrameShot();
+    pfLastShot=pfShotInfo(p);pfFrameShot();if(pfFrameDialog.classList.contains('pf-frame-mode'))pfFrameTint(img);
   }
   function pfFrameVisuals(){
     pfFrameDialog.dataset.pfFill=pfFramePrefs.fill;
@@ -1482,7 +1506,7 @@ window.fetch=async (url,opt={})=>{
   function pfFrameTick(){const now=new Date(),time=pfFrameTools.querySelector('.pf-frame-time');time.querySelector('strong').textContent=now.toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'});time.querySelector('span').textContent=now.toLocaleDateString('ru-RU',{weekday:'long',day:'numeric',month:'long'});}
   function pfFrameStep(step){const n=viewerPhotos.length;if(n>1)openViewer((state.activeIndex+step+n)%n);}
   function pfFrameSchedule(){clearInterval(pfFrameTimer);pfFrameTimer=null;if(pfFramePlaying&&pfFrameDialog.classList.contains('pf-frame-mode')&&pfFrameSettings.hidden&&viewerPhotos.length>1)pfFrameTimer=setInterval(()=>pfFrameStep(1),pfFramePrefs.seconds*1000);}
-  function pfFramePlay(on){pfFramePlaying=on;const b=pfFrameTools.querySelector('[data-frame="play"]');b.textContent=on?'Ⅱ':'▶';b.setAttribute('aria-label',on?'Пауза':'Воспроизвести');pfFrameSchedule();}
+  function pfFramePlay(on){pfFramePlaying=on;const b=pfFrameTools.querySelector('[data-frame="play"]');b.innerHTML=on?'<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 5v14M15 5v14"/></svg>':'<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M8.5 5.5 19 12 8.5 18.5Z"/></svg>';b.setAttribute('aria-label',on?'Пауза':'Воспроизвести');b.title=on?'Пауза':'Воспроизвести';pfFrameSchedule();}
   function pfFrameReveal(){if(!pfFrameDialog.classList.contains('pf-frame-mode'))return;pfFrameDialog.classList.remove('pf-frame-idle');clearTimeout(pfFrameHide);pfFrameHide=setTimeout(()=>{if(pfFrameSettings.hidden&&!pfFrameTools.querySelector('.pf-frame-capsule').contains(document.activeElement))pfFrameDialog.classList.add('pf-frame-idle');},3000);}
   function pfFrameSourceList(){
     const select=pfFrameSettings.querySelector('[data-pref="source"]'),choices=[['current','Текущая подборка'],['all','Все фотографии'],['favorites','Избранное'],...state.albums.map(a=>['album:'+String(albumId(a)),albumName(a)])];
@@ -1557,7 +1581,7 @@ window.fetch=async (url,opt={})=>{
     if(document.activeElement instanceof HTMLElement)document.activeElement.blur();
     pfFrameOrigin={photos:viewerPhotos,index:state.activeIndex};
     $('#vw-inspector').hidden=true;$('#viewer-details').hidden=true;$('#vw-info').setAttribute('aria-pressed','false');$('#vw-album-pop').hidden=true;$('#vw-album').setAttribute('aria-expanded','false');
-    resetViewerZoom();$('#vw-range').value=100;pfFrameDialog.classList.add('pf-frame-mode','immersive');pfFrameTools.hidden=false;$('#vw-full').setAttribute('aria-pressed','true');pfFrameSourceList();pfFrameVisuals();pfFrameTick();
+    resetViewerZoom();$('#vw-range').value=100;pfFrameDialog.classList.add('pf-frame-mode','immersive');pfFrameTools.hidden=false;pfFrameTint($('#viewer-stage img'));$('#vw-full').setAttribute('aria-pressed','true');pfFrameSourceList();pfFrameVisuals();pfFrameTick();
     if(!pfFrameApplySource()){pfFramePrefs.source='current';pfFrameSourceList();pfWrite(pfFrameKey,pfFramePrefs);}clearInterval(pfFrameClock);pfFrameClock=setInterval(pfFrameTick,15000);pfFramePlay(true);pfFrameReveal();
     pfWeatherUpdate();clearInterval(pfWeatherTimer);pfWeatherTimer=setInterval(pfWeatherUpdate,1800000);
     if(pfFramePrefs.weather&&pfFramePrefs.locationMode==='auto'&&navigator.permissions?.query){const seq=pfPlaceSeq;navigator.permissions.query({name:'geolocation'}).then(p=>{if(seq===pfPlaceSeq&&p.state==='granted'&&pfFramePrefs.locationMode==='auto'&&pfFramePrefs.weather&&pfFrameDialog.classList.contains('pf-frame-mode'))pfAutoPlace();}).catch(()=>{});}
@@ -1581,7 +1605,7 @@ window.fetch=async (url,opt={})=>{
     else if(action==='clear-location'){pfPlaceSeq++;pfWeatherSeq++;pfWeatherAbort?.abort();pfFramePrefs.place=null;pfFramePrefs.locationMode='manual';pfWrite(pfFrameKey,pfFramePrefs);try{localStorage.removeItem(pfWeatherKey)}catch(_){}pfFrameSourceList();pfWeatherPaint(null,false,'Выберите город в настройках');}
     else if(action==='play')pfFramePlay(!pfFramePlaying);
     else if(action==='prev'||action==='next'){pfFrameStep(action==='prev'?-1:1);pfFrameSchedule();}
-    if(action!=='settings'&&action!=='auto')e.target.blur();pfFrameReveal();
+    if(action!=='settings'&&action!=='auto'&&e.detail>0)e.target.closest('button')?.blur();pfFrameReveal();
   });
   pfFrameDialog.addEventListener('pointermove',pfFrameReveal,{passive:true});pfFrameTools.addEventListener('focusin',pfFrameReveal);
   new ResizeObserver(()=>{if(pfFrameDialog.open){applyWorkspaceZoom();for(const b of $('#cover-flow').children)pfSizeCover(b);}}).observe(pfFrameDialog.querySelector('.vw-body'));
