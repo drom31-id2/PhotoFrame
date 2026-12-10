@@ -1419,15 +1419,15 @@ window.fetch=async (url,opt={})=>{
   pfFrameDialog.append(pfFrameTools);
   const pfFrameSettings=pfFrameTools.querySelector('.pf-frame-settings'),pfWeatherBox=pfFrameTools.querySelector('.pf-frame-weather');
   const pfBackdrop=document.createElement('div');pfBackdrop.className='pf-photo-backdrop';pfBackdrop.setAttribute('aria-hidden','true');
-  const pfBackdropLayers=[new Image(),new Image()];let pfBackdropIndex=0;
+  const pfBackdropLayers=[new Image(),new Image()];let pfBackdropIndex=0,pfBackdropSeq=0;
   for(const im of pfBackdropLayers){im.alt='';im.decoding='async';pfBackdrop.append(im);}
   pfFrameDialog.querySelector('.vw-body').prepend(pfBackdrop);
-  function pfClearBackdrop(){pfBackdropLayers.forEach(im=>{im.classList.remove('pf-backdrop-active');im.removeAttribute('src');});pfLastShot=null;pfFrameShot();}
+  function pfClearBackdrop(){pfBackdropSeq++;pfBackdropLayers.forEach(im=>{im.onload=null;im.classList.remove('pf-backdrop-active');im.removeAttribute('src');});pfLastShot=null;pfFrameShot();}
   function pfFrameShot(){const el=pfFrameTools.querySelector('.pf-frame-shot');el.hidden=!pfFramePrefs.shot||!pfLastShot;el.querySelector('small').textContent=pfLastShot?.label||'';el.querySelector('b').textContent=pfLastShot?.date||'';}
   function pfUpdateBackdrop(img,p){
     const src=img.currentSrc||img.src;if(!src)return;
-    const active=pfBackdropLayers[pfBackdropIndex];
-    if(active.getAttribute('src')!==src){const next=1-pfBackdropIndex,layer=pfBackdropLayers[next];layer.onload=()=>{if(layer.getAttribute('src')!==src)return;pfBackdropLayers[pfBackdropIndex].classList.remove('pf-backdrop-active');pfBackdropIndex=next;layer.classList.add('pf-backdrop-active');};layer.src=src;}
+    const seq=++pfBackdropSeq,active=pfBackdropLayers[pfBackdropIndex];
+    if(active.getAttribute('src')!==src){const next=1-pfBackdropIndex,layer=pfBackdropLayers[next];layer.onload=()=>{if(seq!==pfBackdropSeq||layer.getAttribute('src')!==src)return;pfBackdropLayers[pfBackdropIndex].classList.remove('pf-backdrop-active');pfBackdropIndex=next;layer.classList.add('pf-backdrop-active');};layer.src=src;}else{pfBackdropLayers[1-pfBackdropIndex].onload=null;}
     pfLastShot=pfShotInfo(p);pfFrameShot();
   }
   function pfFrameVisuals(){
