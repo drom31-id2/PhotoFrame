@@ -17,7 +17,9 @@ The authoritative product requirements, design corrections, architecture, develo
 Do **not** commit real photos, personal file paths, EXIF GPS information, authentication secrets, API tokens, backups or database exports. The published preview must use synthetic or explicitly licensed demo images and a mock API. This repository does not replace the local PhotoFrame app, data store or photo library.
 
 ## Design contract
-Dark Lavender Glass; horizontal text-only primary navigation; justified library layout; two-mode gallery/virtual photo desk; monolithic frosted lavender glass folders with defined reflective edges and covers; central sharp spatial viewer with progressively frosted sides; accessible, keyboard-friendly controls. Protect original photos and the existing desktop implementation.
+Retro Glass · Teal is the primary theme; Lavender Glass remains an alternative. Horizontal text-only primary navigation; justified library layout; gallery and stable photo desk with an explicit reserve queue; square optical-glass folders with reflective edges and covers; sharp central spatial viewer with progressively frosted sides; accessible controls. Protect original photos and the existing desktop implementation.
 
 ## Status
+Current checkpoint (2026-12-10): prototype stabilization, stages 1–2. See [PROJECT.md](PROJECT.md) v1.12 and the [end-of-day audit](AUDIT_2026-12-10.md) for verified defects, limitations and the next-session backlog. This is not a native release candidate.
+
 Full standalone interactive prototype migrated from `PhotoFrame_Interactive.html`. All 80 sample items remain, with synthetic landscape illustrations replacing embedded raster images; no actual photo library is connected. Native desktop operations remain mock-only or unavailable in the browser. The repository retains the original UI's mock API, navigation, photo desk and gallery, and adds layered glass album covers and the spatial-viewer materials. JavaScript syntax validated before commit; browser acceptance testing remains open. See GitHub Actions for deployment status.
