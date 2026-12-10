@@ -619,8 +619,10 @@ body[data-pf-palette="retro"] #viewer{--pf-flow-base:#31514D;--pf-flow-rim:#c4dd
 #viewer .pf-frame-capsule button:hover,#viewer .pf-frame-capsule button:focus-visible{background:#ffffff28!important}
 #viewer .pf-frame-capsule button:focus-visible{outline:2px solid #fff;outline-offset:1px}
 #viewer .pf-frame-capsule button:active{transform:scale(.94)}
-#viewer .pf-frame-capsule button[data-frame="play"],#viewer .pf-frame-capsule button[data-frame="play"]:hover,#viewer .pf-frame-capsule button[data-frame="play"]:active,#viewer .pf-frame-capsule button[data-frame="play"]:focus-visible{background:transparent!important;border-color:transparent!important;box-shadow:none!important;border-radius:8px!important}
-#viewer .pf-frame-capsule button[data-frame="play"] svg{width:30px!important;height:30px!important;min-width:30px!important;min-height:30px!important}
+#viewer .pf-frame-capsule button[data-frame="play"],#viewer .pf-frame-capsule button[data-frame="play"]:hover,#viewer .pf-frame-capsule button[data-frame="play"]:active,#viewer .pf-frame-capsule button[data-frame="play"]:focus-visible{background:transparent!important;border:0!important;box-shadow:none!important;border-radius:0!important;outline:none!important;filter:none!important;appearance:none!important}
+#viewer .pf-frame-capsule button[data-frame="play"]::before,#viewer .pf-frame-capsule button[data-frame="play"]::after{content:none!important;display:none!important}
+#viewer .pf-frame-capsule button[data-frame="play"]:focus-visible svg{filter:drop-shadow(0 0 3px #ffffff90)}
+#viewer .pf-frame-capsule button[data-frame="play"] svg{width:30px!important;height:30px!important;min-width:30px!important;min-height:30px!important;stroke-width:1.35!important;background:none!important;border:0!important;box-shadow:none!important;outline:none!important}
 @media(max-width:280px){.pf-frame-capsule{grid-template-columns:repeat(5,36px);gap:2px;padding:4px}#viewer .pf-frame-capsule button{width:36px!important;height:36px!important;min-width:36px!important;min-height:36px!important;max-width:36px!important;max-height:36px!important}}
 #viewer.pf-frame-idle .pf-frame-capsule{opacity:0;pointer-events:none;transform:translate(-50%,8px)}
 @media(prefers-reduced-motion:reduce){.pf-frame-capsule{transition:none!important}}
