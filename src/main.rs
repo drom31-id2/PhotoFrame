@@ -1555,6 +1555,10 @@ fn catalog_desk_folders(state: tauri::State<'_, AppState>) -> Result<Vec<String>
 
 #[tauri::command]
 fn catalog_desk_create_folder(state: tauri::State<'_, AppState>, relative: String) -> Result<(), String> {
+    catalog_desk_create_folder_impl(&state, relative)
+}
+
+fn catalog_desk_create_folder_impl(state: &AppState, relative: String) -> Result<(), String> {
     let db = state.db.lock().map_err(|_| "database lock poisoned".to_string())?;
     let (root, _) = desk_test_catalog_root(&state, &db)?;
     organization::desk_create_folder(&root, &relative).map_err(|e| e.to_string())
@@ -1562,6 +1566,10 @@ fn catalog_desk_create_folder(state: tauri::State<'_, AppState>, relative: Strin
 
 #[tauri::command]
 fn catalog_desk_preview(state: tauri::State<'_, AppState>, requests: Vec<DeskMoveRequest>) -> Result<u64, String> {
+    catalog_desk_preview_impl(&state, requests)
+}
+
+fn catalog_desk_preview_impl(state: &AppState, requests: Vec<DeskMoveRequest>) -> Result<u64, String> {
     let db = state.db.lock().map_err(|_| "database lock poisoned".to_string())?;
     validate_desk_batch(&state, &db, &requests)?;
     photoframe_sync::revision(&db).map_err(|e| e.to_string())
@@ -1585,6 +1593,10 @@ struct DeskBatchOutcome {
 fn catalog_desk_move(
     state: tauri::State<'_, AppState>, requests: Vec<DeskMoveRequest>, revision: u64, confirmed: bool,
 ) -> Result<DeskBatchOutcome, String> {
+    catalog_desk_move_impl(&state, requests, revision, confirmed)
+}
+
+fn catalog_desk_move_impl(state: &AppState, requests: Vec<DeskMoveRequest>, revision: u64, confirmed: bool) -> Result<DeskBatchOutcome, String> {
     if !confirmed { return Err("Требуется подтверждение переноса.".into()); }
     let mut db = state.db.lock().map_err(|_| "database lock poisoned".to_string())?;
     let root = validate_desk_batch(&state, &db, &requests)?;
@@ -1629,6 +1641,10 @@ fn catalog_metadata_read(state: tauri::State<'_, AppState>, uids: Vec<String>) -
 
 #[tauri::command]
 fn catalog_metadata_save(state: tauri::State<'_, AppState>, revision: u64, edits: Vec<photoframe_sync::UserMetadataEdit>) -> Result<(), String> {
+    catalog_metadata_save_impl(&state, revision, edits)
+}
+
+fn catalog_metadata_save_impl(state: &AppState, revision: u64, edits: Vec<photoframe_sync::UserMetadataEdit>) -> Result<(), String> {
     let mut db = state.db.lock().map_err(|_| "database lock poisoned".to_string())?;
     desk_test_catalog_root(&state, &db)?;
     photoframe_sync::save_user_metadata_batch(&mut db, revision, &edits)
@@ -1650,6 +1666,10 @@ fn catalog_desk_history(state: tauri::State<'_, AppState>) -> Result<serde_json:
 
 #[tauri::command]
 fn catalog_desk_backup(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    catalog_desk_backup_impl(&state)
+}
+
+fn catalog_desk_backup_impl(state: &AppState) -> Result<String, String> {
     let db = state.db.lock().map_err(|_| "database lock poisoned".to_string())?;
     let (root, _) = desk_test_catalog_root(&state, &db)?;
     let journals = state.data_dir.join("organization-journals");
@@ -1761,6 +1781,10 @@ fn catalog_file_check(db: &Connection, root: &Path) -> Result<serde_json::Value,
 
 #[tauri::command]
 fn catalog_desk_restore_copy(state: tauri::State<'_, AppState>, backup_id: String, activate: Option<bool>) -> Result<serde_json::Value, String> {
+    catalog_desk_restore_copy_impl(&state, backup_id, activate)
+}
+
+fn catalog_desk_restore_copy_impl(state: &AppState, backup_id: String, activate: Option<bool>) -> Result<serde_json::Value, String> {
     let mut live_guard = state.db.lock().map_err(|_| "database lock poisoned".to_string())?;
     let session = state.desk_test_id.ok_or("Доступно только в тестовой сессии.")?;
     let root = state.desk_test_root.as_ref().ok_or("Нет тестового источника.")?;
@@ -1894,6 +1918,10 @@ fn activate_desk_catalog(state: &AppState, live: &mut Connection, output: &Path,
 
 #[tauri::command]
 fn catalog_desk_undo(state: tauri::State<'_, AppState>, journal_id: String) -> Result<(), String> {
+    catalog_desk_undo_impl(&state, journal_id)
+}
+
+fn catalog_desk_undo_impl(state: &AppState, journal_id: String) -> Result<(), String> {
     let mut db = state.db.lock().map_err(|_| "database lock poisoned".to_string())?;
     let (root, _) = desk_test_catalog_root(&state, &db)?;
     let directory = state.data_dir.join("organization-journals");
@@ -2298,12 +2326,120 @@ fn run_webview_probe(trace: StartupTrace) -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
+// Functional acceptance uses the same implementations as the IPC wrappers.
+// No network listener, WebView, production catalog or user-supplied photo root.
+fn organizer_self_test() -> Result<(), Box<dyn std::error::Error>> {
+    let test = prepare_desk_test(&std::env::temp_dir())?;
+    println!("Тестовая медиатека: {}", test.source.display());
+    println!("Служебные данные: {}", test.data.display());
+    let state = initialize_state(0, false, Some(&test))?;
+    let root = &test.source;
+    let (uid, hash, original, initial_meta) = {
+        let db = state.db.lock().map_err(|_| "database lock poisoned")?;
+        desk_test_catalog_root(&state, &db)?;
+        let (uid, hash, relative): (String,String,String) = db.query_row(
+            "SELECT uid,sha256,rel_path FROM photos WHERE status='active' AND rel_path='01.png'", [],
+            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        let metadata = photoframe_sync::read_user_metadata(&db,&uid)?.metadata;
+        (uid,hash,relative,metadata)
+    };
+    let revision = || -> Result<u64, String> {
+        let db = state.db.lock().map_err(|_| "database lock poisoned".to_string())?;
+        photoframe_sync::revision(&db).map_err(|e| e.to_string())
+    };
+    let verify_files = || -> Result<(), String> {
+        let db = state.db.lock().map_err(|_| "database lock poisoned".to_string())?;
+        if catalog_file_check(&db,root)?["all_matched"].as_bool() != Some(true) {
+            return Err("Снимки не соответствуют каталогу.".into());
+        }
+        Ok(())
+    };
+    verify_files()?;
+    let backup = catalog_desk_backup_impl(&state)?;
+    let backup_id = Path::new(&backup).file_name().and_then(|v|v.to_str())
+        .and_then(|v|v.strip_prefix("catalog-backup-")).ok_or("Нет UUID копии.")?.to_string();
+    let mut edited = initial_meta.clone();
+    edited.capture_date = Some("2001-02-03".into());
+    edited.note = "Organizer acceptance".into();
+    catalog_metadata_save_impl(&state,revision()?,vec![photoframe_sync::UserMetadataEdit{
+        uid:uid.clone(),sha256:hash.clone(),metadata:edited.clone()
+    }])?;
+    let before = revision()?;
+    let detached = catalog_desk_restore_copy_impl(&state,backup_id.clone(),Some(false))?;
+    if detached["active_catalog_changed"].as_bool()!=Some(false)
+        || detached["file_check"]["all_matched"].as_bool()!=Some(true)
+        || revision()? != before {
+        return Err("Отдельное восстановление не прошло проверку.".into());
+    }
+    {
+        let db = state.db.lock().map_err(|_| "database lock poisoned")?;
+        if photoframe_sync::read_user_metadata(&db,&uid)?.metadata != edited {
+            return Err("Отдельное восстановление изменило рабочие метаданные.".into());
+        }
+    }
+    let activated = catalog_desk_restore_copy_impl(&state,backup_id.clone(),Some(true))?;
+    let safety = PathBuf::from(activated["safety_backup"].as_str().ok_or("Нет страховочной копии.")?);
+    if activated["active_catalog_changed"].as_bool()!=Some(true) || revision()?<=before
+        || !safety.join("COMPLETE.json").is_file() {
+        return Err("Активация или страховочная копия не подтверждены.".into());
+    }
+    {
+        let db = state.db.lock().map_err(|_| "database lock poisoned")?;
+        if photoframe_sync::read_user_metadata(&db,&uid)?.metadata != initial_meta {
+            return Err("Метаданные не восстановлены.".into());
+        }
+        let saved = Connection::open_with_flags(safety.join("catalog.sqlite3"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        if photoframe_sync::read_user_metadata(&saved,&uid)?.metadata != edited {
+            return Err("Страховочная копия не сохранила правки.".into());
+        }
+    }
+    verify_files()?;
+    println!("PASS: backup, detached restore, metadata activation, revision, safety backup");
+    catalog_desk_create_folder_impl(&state,"Acceptance".into())?;
+    let requests = {
+        let db = state.db.lock().map_err(|_| "database lock poisoned")?;
+        let (_, source_id) = desk_test_catalog_root(&state,&db)?;
+        let second_uid: String = db.query_row("SELECT uid FROM photos WHERE status='active' AND rel_path='03.png'",[],|r|r.get(0))?;
+        vec![
+            DeskMoveRequest{source_id:source_id.clone(),uid:uid.clone(),from:original.clone(),to:"Acceptance/01-renamed.png".into()},
+            DeskMoveRequest{source_id,uid:second_uid,from:"03.png".into(),to:"Acceptance/03-renamed.png".into()}
+        ]
+    };
+    let preview = catalog_desk_preview_impl(&state,requests.iter().map(|r|DeskMoveRequest{
+        source_id:r.source_id.clone(),uid:r.uid.clone(),from:r.from.clone(),to:r.to.clone()
+    }).collect())?;
+    let moved = catalog_desk_move_impl(&state,requests,preview,true)?;
+    if moved.error.is_some() || moved.completed.len()!=2 { return Err("Групповой перенос не завершён.".into()); }
+    verify_files()?;
+    let before_reject = revision()?;
+    let rejected = catalog_desk_restore_copy_impl(&state,backup_id.clone(),Some(true));
+    match rejected {
+        Err(error) if error.contains("источник или файлы не подтверждены") => {},
+        _ => return Err("Не подтверждён отказ активации при изменении путей.".into()),
+    }
+    if revision()? != before_reject { return Err("Отказ изменил ревизию.".into()); }
+    for item in moved.completed.iter().rev() {
+        catalog_desk_undo_impl(&state,item.id.clone())?;
+    }
+    verify_files()?;
+    let before_reject = revision()?;
+    match catalog_desk_restore_copy_impl(&state,backup_id,Some(true)) {
+        Err(error) if error.contains("История файловых операций изменилась") => {},
+        _ => return Err("Не подтверждён отказ активации при изменении журнала.".into()),
+    }
+    if revision()? != before_reject { return Err("Отказ изменил ревизию.".into()); }
+    println!("PASS: folder, batch move/rename, undo, path/journal activation guards");
+    println!("PASS: organizer-self-test; GUI/IPC rendering not tested");
+    Ok(())
+}
+
 fn run(trace: StartupTrace) -> Result<(), Box<dyn std::error::Error>> {
     match std::env::args_os()
         .nth(1)
         .as_deref()
         .and_then(std::ffi::OsStr::to_str)
     {
+        Some("--organizer-self-test") => return organizer_self_test(),
         Some("--browser") => return run_in_browser(&trace),
         Some("--probe-webview2") => return run_webview_probe(trace),
         _ => {}
