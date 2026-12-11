@@ -1,0 +1,30 @@
+# PF19 synthetic test only. Do not point at the regular PhotoFrame API.
+{
+    admin off
+    persist_config off
+    auto_https disable_redirects
+    skip_install_trust
+    storage file_system "{$PFS_DESK_CADDY_DATA}"
+    servers {
+        protocols h1 h2
+        timeouts {
+            read_header 10s
+            read_body 30s
+            idle 60s
+        }
+    }
+}
+https://{$PFS_DESK_GATEWAY_IP}:8443 {
+    bind {$PFS_DESK_GATEWAY_IP}
+    tls internal
+    @desk path /ipad/desk/ /ipad/desk.js /api/v1/snapshot /api/v1/previews/* /api/v1/albums /api/v1/albums/*/photos /api/v1/desk/capabilities /api/v1/desk/album-create /api/v1/desk/album-batch /api/v1/desk/album-undo
+    handle @desk {
+        reverse_proxy 127.0.0.1:{$PFS_PORT} {
+            header_up Host 127.0.0.1:{$PFS_PORT}
+            header_up X-PFS-Gateway-Key {$PFS_DESK_GATEWAY_KEY}
+        }
+    }
+    handle {
+        respond 404
+    }
+}
