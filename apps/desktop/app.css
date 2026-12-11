@@ -620,3 +620,12 @@ body[data-pf-palette="retro"] #viewer.pf-frame-mode .vw-body{background:#152626!
 .pf-history-rows{display:grid;gap:8px;max-height:45vh;overflow:auto;margin:14px 0;}
 .pf-history-row{display:grid;gap:4px;padding:10px;border-radius:10px;background:#ffffff0e;overflow-wrap:anywhere;}
 .pf-history-row small{opacity:.7;}
+
+/* User annotations reuse the organizer dialog; no change to original media. */
+.pf-metadata-dialog{max-height:calc(100vh - 40px);overflow:auto;}
+.pf-metadata-dialog [data-single]:not([hidden]){display:grid;gap:12px;}
+.pf-metadata-dialog [data-single][hidden]{display:none!important;}
+.pf-metadata-dialog textarea{box-sizing:border-box;width:100%;resize:vertical;padding:10px 12px;border-radius:12px;border:1px solid #c0dace55;background:#ffffff12;color:inherit;font:inherit;}
+.pf-metadata-dialog small{line-height:1.4;opacity:.78;}
+.pf-metadata-coordinates{display:grid;grid-template-columns:1fr 1fr;gap:12px;}
+.pf-metadata-edit{margin-top:12px;min-height:40px;border-radius:20px;padding:0 16px;border:1px solid #ffffff36;background:#ffffff18;color:inherit;font:inherit;}

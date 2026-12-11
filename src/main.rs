@@ -1454,6 +1454,24 @@ fn catalog_desk_move(
 }
 
 #[tauri::command]
+fn catalog_metadata_read(state: tauri::State<'_, AppState>, uids: Vec<String>) -> Result<serde_json::Value, String> {
+    let db = state.db.lock().map_err(|_| "database lock poisoned".to_string())?;
+    desk_test_catalog_root(&state, &db)?;
+    if uids.is_empty() || uids.len() > 48 { return Err("Выберите от 1 до 48 снимков.".into()); }
+    let entries = uids.iter().map(|uid| photoframe_sync::read_user_metadata(&db, uid))
+        .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "revision": photoframe_sync::revision(&db).map_err(|e| e.to_string())?, "entries": entries }))
+}
+
+#[tauri::command]
+fn catalog_metadata_save(state: tauri::State<'_, AppState>, revision: u64, edits: Vec<photoframe_sync::UserMetadataEdit>) -> Result<(), String> {
+    let mut db = state.db.lock().map_err(|_| "database lock poisoned".to_string())?;
+    desk_test_catalog_root(&state, &db)?;
+    photoframe_sync::save_user_metadata_batch(&mut db, revision, &edits)
+        .map_err(|e| format!("Метаданные не сохранены. Проверьте поля и актуальность каталога: {e}"))
+}
+
+#[tauri::command]
 fn catalog_desk_history(state: tauri::State<'_, AppState>) -> Result<Vec<organization::DeskJournalEntry>, String> {
     // History remains readable even when file writes have stopped.
     let root = state.desk_test_root.as_ref().ok_or("Доступно только в тесте.")?;
@@ -1966,6 +1984,8 @@ fn run(trace: StartupTrace) -> Result<(), Box<dyn std::error::Error>> {
             catalog_desk_preview,
             catalog_desk_move,
             catalog_desk_undo,
+            catalog_metadata_read,
+            catalog_metadata_save,
             catalog_desk_history,
             catalog_desk_backup,
             remove_source,

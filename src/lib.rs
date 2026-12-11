@@ -26,9 +26,98 @@ CREATE INDEX IF NOT EXISTS photos_content ON photos(status,sha256,size);
 CREATE TABLE IF NOT EXISTS photo_versions(uid TEXT NOT NULL REFERENCES photos(uid), sha256 TEXT NOT NULL, size INTEGER NOT NULL, source_mtime INTEGER NOT NULL, PRIMARY KEY(uid,sha256));
 CREATE TABLE IF NOT EXISTS tombstones(uid TEXT PRIMARY KEY REFERENCES photos(uid), generation TEXT NOT NULL, removed_revision INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS photo_media(uid TEXT PRIMARY KEY REFERENCES photos(uid), source_sha256 TEXT NOT NULL, capture_date TEXT NOT NULL, capture_date_source TEXT NOT NULL, media_kind TEXT NOT NULL, exif_json TEXT, preview_sha256 TEXT, preview_size INTEGER, preview_rel_path TEXT, preview_algorithm_version TEXT, perceptual_hash TEXT, perceptual_hash_version TEXT, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS photo_user_metadata(uid TEXT NOT NULL REFERENCES photos(uid) ON DELETE CASCADE, source_sha256 TEXT NOT NULL, capture_date TEXT, metadata_json TEXT NOT NULL, PRIMARY KEY(uid,source_sha256));
 CREATE TABLE IF NOT EXISTS albums(album_id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'manual', rule_json TEXT, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS album_items(album_id TEXT NOT NULL REFERENCES albums(album_id) ON DELETE CASCADE, uid TEXT NOT NULL REFERENCES photos(uid) ON DELETE CASCADE, position INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(album_id,uid));
 "#;
+
+/// User-confirmed annotations are stored separately from extracted metadata
+/// and keyed to a particular UID/content version, not a path or hash alone.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, serde::Deserialize)]
+pub struct UserMetadata {
+    pub capture_date: Option<String>,
+    pub rating: u8,
+    pub color: Option<String>,
+    pub tags: Vec<String>,
+    pub note: String,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+}
+
+#[derive(Serialize)]
+pub struct UserMetadataView {
+    pub uid: String,
+    pub sha256: String,
+    pub original_date: Option<String>,
+    pub original_date_source: Option<String>,
+    pub metadata: UserMetadata,
+}
+
+#[derive(serde::Deserialize)]
+pub struct UserMetadataEdit {
+    pub uid: String,
+    pub sha256: String,
+    pub metadata: UserMetadata,
+}
+
+fn decode_user_metadata(raw: Option<String>) -> rusqlite::Result<UserMetadata> {
+    raw.map(|json| serde_json::from_str(&json).map_err(|_| rusqlite::Error::InvalidQuery))
+        .transpose().map(|value| value.unwrap_or_default())
+}
+
+pub fn read_user_metadata(conn: &Connection, uid: &str) -> rusqlite::Result<UserMetadataView> {
+    conn.query_row(
+        "SELECT p.sha256,m.capture_date,m.capture_date_source,u.metadata_json
+         FROM photos p LEFT JOIN photo_media m ON m.uid=p.uid AND m.source_sha256=p.sha256
+         LEFT JOIN photo_user_metadata u ON u.uid=p.uid AND u.source_sha256=p.sha256
+         WHERE p.uid=?1 AND p.status='active'",
+        [uid], |r| Ok(UserMetadataView {
+            uid: uid.into(), sha256: r.get(0)?, original_date: r.get(1)?,
+            original_date_source: r.get(2)?, metadata: decode_user_metadata(r.get(3)?)?,
+        }),
+    )
+}
+
+fn validate_user_metadata(value: &UserMetadata) -> rusqlite::Result<()> {
+    let tags: HashSet<_> = value.tags.iter().map(|tag| tag.to_lowercase()).collect();
+    if value.capture_date.as_deref().is_some_and(|date| !valid_iso_date(date))
+        || value.rating > 5
+        || value.color.as_deref().is_some_and(|c| !matches!(c, "red"|"orange"|"yellow"|"green"|"blue"|"purple"))
+        || value.tags.len() > 20 || tags.len() != value.tags.len()
+        || value.tags.iter().any(|tag| tag.is_empty() || tag.trim() != tag || tag.chars().count() > 40 || tag.chars().any(char::is_control))
+        || value.note.chars().count() > 2000
+        || value.note.chars().any(|c| c.is_control() && !matches!(c, '\n'|'\r'|'\t'))
+        || value.latitude.is_some() != value.longitude.is_some()
+        || value.latitude.is_some_and(|v| !v.is_finite() || !(-90.0..=90.0).contains(&v))
+        || value.longitude.is_some_and(|v| !v.is_finite() || !(-180.0..=180.0).contains(&v))
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(())
+}
+
+/// All annotations in a batch commit together. No source file is opened or
+/// modified. A stale snapshot or changed content version rejects the batch.
+pub fn save_user_metadata_batch(conn: &mut Connection, expected_revision: u64, edits: &[UserMetadataEdit]) -> rusqlite::Result<()> {
+    if edits.is_empty() || edits.len() > 48 { return Err(rusqlite::Error::InvalidQuery); }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if revision(&tx)? != expected_revision { return Err(rusqlite::Error::InvalidQuery); }
+    let mut seen = HashSet::new();
+    for edit in edits {
+        if !seen.insert(&edit.uid) { return Err(rusqlite::Error::InvalidQuery); }
+        validate_user_metadata(&edit.metadata)?;
+        let current = read_user_metadata(&tx, &edit.uid)?;
+        if current.sha256 != edit.sha256 { return Err(rusqlite::Error::InvalidQuery); }
+        let json = serde_json::to_string(&edit.metadata).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        tx.execute(
+            "INSERT INTO photo_user_metadata(uid,source_sha256,capture_date,metadata_json) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(uid,source_sha256) DO UPDATE SET capture_date=excluded.capture_date,metadata_json=excluded.metadata_json",
+            params![edit.uid, edit.sha256, edit.metadata.capture_date, json],
+        )?;
+    }
+    tx.execute("UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='revision'", [])?;
+    tx.commit()
+}
 
 #[derive(Clone, Serialize)]
 pub struct Photo {
@@ -46,6 +135,8 @@ pub struct Photo {
     pub perceptual_hash: Option<String>,
     pub perceptual_hash_version: Option<String>,
     pub exif: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_metadata: Option<UserMetadata>,
     pub name: String,
     #[serde(skip_serializing)]
     pub rel_path: String,
@@ -89,7 +180,7 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
         ("library_id", Uuid::new_v4().to_string()),
         ("generation", Uuid::new_v4().to_string()),
         ("revision", "0".to_string()),
-        ("schema_version", "5".to_string()),
+        ("schema_version", "6".to_string()),
     ] {
         conn.execute(
             "INSERT OR IGNORE INTO meta(key,value) VALUES(?1,?2)",
@@ -122,7 +213,7 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
         "CREATE INDEX IF NOT EXISTS photos_source_path ON photos(source_id,rel_path,status)",
     )?;
     conn.execute(
-        "UPDATE meta SET value='5' WHERE key='schema_version' AND value IN ('2','3','4')",
+        "UPDATE meta SET value='6' WHERE key='schema_version' AND value IN ('2','3','4','5')",
         [],
     )?;
     if let Ok(primary_root) = meta(conn, "source_root") {
@@ -548,7 +639,7 @@ pub fn page_with_folders(
         [],
         |r| r.get(0),
     )?;
-    let mut st=conn.prepare("SELECT p.uid,p.sha256,p.size,p.mtime,p.name,p.rel_path,p.favorite,CASE WHEN t.uid IS NULL THEN 0 ELSE 1 END,m.capture_date,m.capture_date_source,m.media_kind,m.preview_sha256,m.preview_size,m.preview_algorithm_version,m.perceptual_hash,m.perceptual_hash_version,m.exif_json,p.source_id FROM photos p LEFT JOIN tombstones t ON t.uid=p.uid LEFT JOIN photo_media m ON m.uid=p.uid AND m.source_sha256=p.sha256 WHERE p.status='active' OR t.uid IS NOT NULL ORDER BY p.uid LIMIT ?1 OFFSET ?2")?;
+    let mut st=conn.prepare("SELECT p.uid,p.sha256,p.size,p.mtime,p.name,p.rel_path,p.favorite,CASE WHEN t.uid IS NULL THEN 0 ELSE 1 END,COALESCE(u.capture_date,m.capture_date),CASE WHEN u.capture_date IS NOT NULL THEN 'manual' ELSE m.capture_date_source END,m.media_kind,m.preview_sha256,m.preview_size,m.preview_algorithm_version,m.perceptual_hash,m.perceptual_hash_version,m.exif_json,p.source_id,u.metadata_json FROM photos p LEFT JOIN tombstones t ON t.uid=p.uid LEFT JOIN photo_media m ON m.uid=p.uid AND m.source_sha256=p.sha256 LEFT JOIN photo_user_metadata u ON u.uid=p.uid AND u.source_sha256=p.sha256 WHERE p.status='active' OR t.uid IS NOT NULL ORDER BY p.uid LIMIT ?1 OFFSET ?2")?;
     let items = st
         .query_map(params![limit as u64, (offset as u64)], |r| {
             let mtime: i64 = r.get(3)?;
@@ -593,6 +684,9 @@ pub fn page_with_folders(
                 perceptual_hash: r.get(14)?,
                 perceptual_hash_version: r.get(15)?,
                 exif: exif_json.and_then(|value| serde_json::from_str(&value).ok()),
+                user_metadata: if include_folder && !deleted {
+                    r.get::<_, Option<String>>(18)?.map(|raw| decode_user_metadata(Some(raw))).transpose()?
+                } else { None },
                 name: r.get(4)?,
                 rel_path,
                 desktop_location,
@@ -661,7 +755,7 @@ pub struct ExactDuplicateGroup {
 }
 
 pub fn timeline(conn: &Connection) -> rusqlite::Result<Vec<TimelineDay>> {
-    let mut stmt = conn.prepare("SELECT p.mtime,m.capture_date FROM photos p LEFT JOIN photo_media m ON m.uid=p.uid AND m.source_sha256=p.sha256 WHERE p.status='active'")?;
+    let mut stmt = conn.prepare("SELECT p.mtime,COALESCE(u.capture_date,m.capture_date) FROM photos p LEFT JOIN photo_media m ON m.uid=p.uid AND m.source_sha256=p.sha256 LEFT JOIN photo_user_metadata u ON u.uid=p.uid AND u.source_sha256=p.sha256 WHERE p.status='active'")?;
     let dates = stmt
         .query_map([], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
@@ -810,7 +904,7 @@ fn validate_virtual_rule(rule: &VirtualAlbumRule) -> rusqlite::Result<()> {
 fn virtual_album_count(conn: &Connection, rule: &VirtualAlbumRule) -> rusqlite::Result<u64> {
     validate_virtual_rule(rule)?;
     conn.query_row(
-        "SELECT COUNT(*) FROM photos p JOIN photo_media m ON m.uid=p.uid AND m.source_sha256=p.sha256 WHERE p.status='active' AND (?1 IS NULL OR CAST(substr(m.capture_date,1,4) AS INTEGER)=?1) AND (?2 IS NULL OR p.favorite=?2) AND (?3 IS NULL OR m.media_kind=?3) AND (?4 IS NULL OR m.capture_date>=?4) AND (?5 IS NULL OR m.capture_date<=?5)",
+        "SELECT COUNT(*) FROM photos p JOIN photo_media m ON m.uid=p.uid AND m.source_sha256=p.sha256 LEFT JOIN photo_user_metadata u ON u.uid=p.uid AND u.source_sha256=p.sha256 WHERE p.status='active' AND (?1 IS NULL OR CAST(substr((CASE WHEN u.capture_date IS NOT NULL THEN u.capture_date WHEN m.capture_date_source='exif' THEN m.capture_date END),1,4) AS INTEGER)=?1) AND (?2 IS NULL OR p.favorite=?2) AND (?3 IS NULL OR m.media_kind=?3) AND (?4 IS NULL OR (CASE WHEN u.capture_date IS NOT NULL THEN u.capture_date WHEN m.capture_date_source='exif' THEN m.capture_date END)>=?4) AND (?5 IS NULL OR (CASE WHEN u.capture_date IS NOT NULL THEN u.capture_date WHEN m.capture_date_source='exif' THEN m.capture_date END)<=?5)",
         params![rule.capture_year, rule.favorite.map(i64::from), rule.media_kind, rule.date_from, rule.date_to],
         |row| row.get(0),
     )
@@ -834,7 +928,7 @@ pub fn virtual_album_photo_ids(
         serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
     validate_virtual_rule(&rule)?;
     let mut statement = conn.prepare(
-        "SELECT p.uid FROM photos p JOIN photo_media m ON m.uid=p.uid AND m.source_sha256=p.sha256 WHERE p.status='active' AND (?1 IS NULL OR CAST(substr(m.capture_date,1,4) AS INTEGER)=?1) AND (?2 IS NULL OR p.favorite=?2) AND (?3 IS NULL OR m.media_kind=?3) AND (?4 IS NULL OR m.capture_date>=?4) AND (?5 IS NULL OR m.capture_date<=?5) ORDER BY m.capture_date DESC,p.uid LIMIT ?6 OFFSET ?7",
+        "SELECT p.uid FROM photos p JOIN photo_media m ON m.uid=p.uid AND m.source_sha256=p.sha256 LEFT JOIN photo_user_metadata u ON u.uid=p.uid AND u.source_sha256=p.sha256 WHERE p.status='active' AND (?1 IS NULL OR CAST(substr((CASE WHEN u.capture_date IS NOT NULL THEN u.capture_date WHEN m.capture_date_source='exif' THEN m.capture_date END),1,4) AS INTEGER)=?1) AND (?2 IS NULL OR p.favorite=?2) AND (?3 IS NULL OR m.media_kind=?3) AND (?4 IS NULL OR (CASE WHEN u.capture_date IS NOT NULL THEN u.capture_date WHEN m.capture_date_source='exif' THEN m.capture_date END)>=?4) AND (?5 IS NULL OR (CASE WHEN u.capture_date IS NOT NULL THEN u.capture_date WHEN m.capture_date_source='exif' THEN m.capture_date END)<=?5) ORDER BY (CASE WHEN u.capture_date IS NOT NULL THEN u.capture_date WHEN m.capture_date_source='exif' THEN m.capture_date END) DESC,p.uid LIMIT ?6 OFFSET ?7",
     )?;
     let rows = statement.query_map(
         params![
@@ -869,7 +963,7 @@ pub fn date_memories(
         return Err(rusqlite::Error::InvalidQuery);
     }
     let mut statement = conn.prepare(
-        "SELECT m.capture_date,COUNT(*) FROM photos p JOIN photo_media m ON m.uid=p.uid AND m.source_sha256=p.sha256 WHERE p.status='active' AND substr(m.capture_date,6,5)=?1 AND CAST(substr(m.capture_date,1,4) AS INTEGER)<?2 GROUP BY m.capture_date ORDER BY m.capture_date DESC",
+        "SELECT (CASE WHEN u.capture_date IS NOT NULL THEN u.capture_date WHEN m.capture_date_source='exif' THEN m.capture_date END) AS effective_date,COUNT(*) FROM photos p JOIN photo_media m ON m.uid=p.uid AND m.source_sha256=p.sha256 LEFT JOIN photo_user_metadata u ON u.uid=p.uid AND u.source_sha256=p.sha256 WHERE p.status='active' AND substr((CASE WHEN u.capture_date IS NOT NULL THEN u.capture_date WHEN m.capture_date_source='exif' THEN m.capture_date END),6,5)=?1 AND CAST(substr((CASE WHEN u.capture_date IS NOT NULL THEN u.capture_date WHEN m.capture_date_source='exif' THEN m.capture_date END),1,4) AS INTEGER)<?2 GROUP BY effective_date ORDER BY effective_date DESC",
     )?;
     let rows = statement.query_map(params![month_day, before_year], |row| {
         let capture_date: String = row.get(0)?;
@@ -1937,7 +2031,7 @@ mod tests {
             [&generation],
         ).unwrap();
         init(&conn).unwrap();
-        assert_eq!(meta(&conn, "schema_version").unwrap(), "5");
+        assert_eq!(meta(&conn, "schema_version").unwrap(), "6");
         let (uid, removed_revision): (String, i64) = conn
             .query_row("SELECT uid,removed_revision FROM tombstones", [], |row| {
                 Ok((row.get(0)?, row.get(1)?))
@@ -1967,7 +2061,7 @@ mod tests {
                 .unwrap()
         };
         assert!(columns.contains("preview_algorithm_version"));
-        assert_eq!(meta(&conn, "schema_version").unwrap(), "5");
+        assert_eq!(meta(&conn, "schema_version").unwrap(), "6");
     }
 
     #[test]
@@ -2163,7 +2257,7 @@ mod tests {
             init(&conn).unwrap();
             assert_eq!(meta(&conn, "library_id").unwrap(), first_identity.0);
             assert_eq!(meta(&conn, "generation").unwrap(), first_identity.1);
-            assert_eq!(meta(&conn, "schema_version").unwrap(), "5");
+            assert_eq!(meta(&conn, "schema_version").unwrap(), "6");
         }
     }
 
@@ -2241,9 +2335,9 @@ mod tests {
         init(&conn).unwrap();
         scan(&mut conn, &root).unwrap();
         generate_media(&conn, &root, &previews).unwrap();
-        conn.execute("UPDATE photo_media SET capture_date='2023-05-12' WHERE uid=(SELECT uid FROM photos WHERE name='one.png')", []).unwrap();
-        conn.execute("UPDATE photo_media SET capture_date='2024-05-12' WHERE uid=(SELECT uid FROM photos WHERE name='two.png')", []).unwrap();
-        conn.execute("UPDATE photo_media SET capture_date='2024-05-13' WHERE uid=(SELECT uid FROM photos WHERE name='three.png')", []).unwrap();
+        conn.execute("UPDATE photo_media SET capture_date='2023-05-12',capture_date_source='exif' WHERE uid=(SELECT uid FROM photos WHERE name='one.png')", []).unwrap();
+        conn.execute("UPDATE photo_media SET capture_date='2024-05-12',capture_date_source='exif' WHERE uid=(SELECT uid FROM photos WHERE name='two.png')", []).unwrap();
+        conn.execute("UPDATE photo_media SET capture_date='2024-05-13',capture_date_source='exif' WHERE uid=(SELECT uid FROM photos WHERE name='three.png')", []).unwrap();
         conn.execute("UPDATE photos SET favorite=1 WHERE name='one.png'", [])
             .unwrap();
 
@@ -2541,6 +2635,50 @@ mod tests {
         let all = page(&conn, None, 10, None).unwrap();
         assert_ne!(all.items[0].photo_uid, all.items[1].photo_uid);
         assert_ne!(all.items[0].sha256, all.items[1].sha256);
+    }
+
+    #[test]
+    fn user_metadata_overrides_dates_without_touching_originals() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("photos");
+        let previews = d.path().join("previews");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("test.png");
+        image::RgbImage::from_pixel(8, 8, image::Rgb([12,34,56])).save(&path).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        init(&conn).unwrap();
+        scan(&mut conn, &root).unwrap();
+        generate_media(&conn, &root, &previews).unwrap();
+        let photo = page(&conn, None, 10, None).unwrap().items.remove(0);
+        let mut metadata = UserMetadata {
+            capture_date: Some("2020-05-12".into()), rating: 4,
+            tags: vec!["Семья".into()], ..Default::default()
+        };
+        let rev = revision(&conn).unwrap();
+        save_user_metadata_batch(&mut conn, rev, &[UserMetadataEdit {
+            uid: photo.photo_uid.clone(), sha256: photo.sha256.clone(), metadata: metadata.clone(),
+        }]).unwrap();
+        assert!(save_user_metadata_batch(&mut conn, rev, &[UserMetadataEdit {
+            uid: photo.photo_uid.clone(), sha256: photo.sha256.clone(), metadata: UserMetadata::default(),
+        }]).is_err());
+        scan(&mut conn, &root).unwrap();
+        generate_media(&conn, &root, &previews).unwrap();
+        let local = page_with_folders(&conn, None, 10, None, true).unwrap().items.remove(0);
+        assert_eq!(local.capture_date, "2020-05-12");
+        assert_eq!(local.capture_date_source, "manual");
+        assert_eq!(local.user_metadata, Some(metadata.clone()));
+        assert!(page(&conn, None, 10, None).unwrap().items[0].user_metadata.is_none());
+        assert_eq!(date_memories(&conn, "05-12", 2025).unwrap()[0].capture_year, 2020);
+        assert_eq!(read_user_metadata(&conn, &photo.photo_uid).unwrap().original_date_source.as_deref(), Some("file_mtime"));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        metadata.capture_date = None;
+        let rev = revision(&conn).unwrap();
+        save_user_metadata_batch(&mut conn, rev, &[UserMetadataEdit {
+            uid: photo.photo_uid.clone(), sha256: photo.sha256.clone(), metadata,
+        }]).unwrap();
+        assert_eq!(page(&conn, None, 10, None).unwrap().items[0].capture_date_source, "file_mtime");
+        assert!(date_memories(&conn, "05-12", 2025).unwrap().is_empty());
     }
 
     #[test]
