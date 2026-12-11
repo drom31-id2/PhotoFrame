@@ -1420,6 +1420,11 @@ fn desk_test_catalog_root(state: &AppState, db: &Connection) -> Result<(PathBuf,
     if !state.scan_ok.load(Ordering::Acquire) {
         return Err("Каталог требует проверки; запись остановлена.".into());
     }
+    desk_regular_path(root, true).map_err(|e| e.to_string())?;
+    if root.canonicalize().map_err(|e| e.to_string())? != *root {
+        return Err("Путь источника изменился; запись запрещена.".into());
+    }
+    std::fs::read_dir(root).map_err(|e| e.to_string())?;
     let roots = registered_source_roots(db).map_err(|e| e.to_string())?;
     if roots.len() != 1 || roots[0].status != "active" || roots[0].canonical_root != *root {
         return Err("Источник не принадлежит синтетической медиатеке.".into());
@@ -1594,7 +1599,9 @@ fn catalog_desk_backup(state: tauri::State<'_, AppState>) -> Result<String, Stri
     OpenOptions::new().read(true).write(true).open(&copy_path)
         .map_err(|e| e.to_string())?.sync_all().map_err(|e| e.to_string())?;
     let manifest = serde_json::json!({
-        "kind": "catalog-only-synthetic-backup",
+        "kind": "catalog-only-synthetic-backup-v2",
+        "session": state.desk_test_id,
+        "sha256": catalog_backup_hash(&copy_path)?,
         "source": root,
         "revision": revision,
         "journal_summary": records,
@@ -1606,6 +1613,89 @@ fn catalog_desk_backup(state: tauri::State<'_, AppState>) -> Result<String, Stri
     serde_json::to_writer_pretty(&mut file, &manifest).map_err(|e| e.to_string())?;
     file.sync_all().map_err(|e| e.to_string())?;
     Ok(destination.to_string_lossy().into_owned())
+}
+
+// Only private synthetic-session backups are accepted. A restored database is
+// a detached artifact, never installed over the live catalog or journal.
+fn catalog_backup_hash(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    desk_regular_path(path, false).map_err(|e| e.to_string())?;
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buffer).map_err(|e| e.to_string())?;
+        if n == 0 { break; }
+        hash.update(&buffer[..n]);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn catalog_backup_validate(db: &Connection, root: &Path, hashes: &[String], revision: u64) -> Result<(), String> {
+    let integrity: String = db.query_row("PRAGMA integrity_check", [], |row| row.get(0)).map_err(|e| e.to_string())?;
+    let foreign_errors: bool = db.prepare("PRAGMA foreign_key_check").and_then(|mut stmt| {
+        let mut rows = stmt.query([])?;
+        Ok(rows.next()?.is_some())
+    }).map_err(|e| e.to_string())?;
+    let roots = registered_source_roots(db).map_err(|e| e.to_string())?;
+    if integrity != "ok" || foreign_errors || photoframe_sync::revision(db).map_err(|e| e.to_string())? != revision
+        || roots.len() != 1 || roots[0].canonical_root != root || roots[0].status != "active"
+        || !desk_fixture_catalog_matches(db, hashes).map_err(|e| e.to_string())? {
+        return Err("Копия не соответствует изолированному каталогу.".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn catalog_desk_restore_copy(state: tauri::State<'_, AppState>, backup_id: String) -> Result<serde_json::Value, String> {
+    let session = state.desk_test_id.ok_or("Доступно только в тестовой сессии.")?;
+    let root = state.desk_test_root.as_ref().ok_or("Нет тестового источника.")?;
+    let hashes = state.desk_test_hashes.as_deref().ok_or("Нет контрольных хешей.")?;
+    let id = Uuid::parse_str(&backup_id).map_err(|_| "Некорректный идентификатор копии.")?;
+    let directory = state.data_dir.join(format!("catalog-backup-{id}"));
+    desk_regular_path(&directory, true).map_err(|e| e.to_string())?;
+    if directory.canonicalize().map_err(|e| e.to_string())?.parent() != Some(state.data_dir.as_path()) {
+        return Err("Копия находится вне тестовой сессии.".into());
+    }
+    let manifest_path = directory.join("COMPLETE.json");
+    desk_regular_path(&manifest_path, false).map_err(|e| e.to_string())?;
+    if std::fs::metadata(&manifest_path).map_err(|e| e.to_string())?.len() > 16 * 1024 * 1024 {
+        return Err("Слишком большой манифест.".into());
+    }
+    let manifest: serde_json::Value = serde_json::from_reader(File::open(manifest_path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    if manifest["kind"].as_str() != Some("catalog-only-synthetic-backup-v2")
+        || manifest["session"] != serde_json::json!(session)
+        || manifest["source"] != serde_json::json!(root)
+        || manifest["originals_included"].as_bool() != Some(false) {
+        return Err("Несовместимая копия. Создайте новую копию в этой сессии.".into());
+    }
+    let revision = manifest["revision"].as_u64().ok_or("Нет ревизии копии.")?;
+    let expected = manifest["sha256"].as_str().ok_or("Нет контрольной суммы.")?;
+    let source = directory.join("catalog.sqlite3");
+    if catalog_backup_hash(&source)? != expected { return Err("Контрольная сумма не совпадает.".into()); }
+    for suffix in ["catalog.sqlite3-wal", "catalog.sqlite3-shm", "catalog.sqlite3-journal"] {
+        if std::fs::symlink_metadata(directory.join(suffix)).is_ok() { return Err("Обнаружены дополнительные файлы SQLite.".into()); }
+    }
+    let db = Connection::open_with_flags(&source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
+    catalog_backup_validate(&db, root, hashes, revision)?;
+    let destination = state.data_dir.join(format!("catalog-restored-{}", Uuid::new_v4()));
+    std::fs::create_dir(&destination).map_err(|e| e.to_string())?;
+    let output = destination.join("catalog.sqlite3");
+    db.backup(rusqlite::DatabaseName::Main, &output, None).map_err(|e| e.to_string())?;
+    drop(db);
+    if catalog_backup_hash(&source)? != expected { return Err("Копия изменилась во время восстановления.".into()); }
+    let restored = Connection::open_with_flags(&output, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
+    catalog_backup_validate(&restored, root, hashes, revision)?;
+    drop(restored);
+    OpenOptions::new().write(true).open(&output).map_err(|e| e.to_string())?.sync_all().map_err(|e| e.to_string())?;
+    let report = serde_json::json!({"kind":"detached-catalog", "revision":revision, "backup_id":id,
+        "sha256":catalog_backup_hash(&output)?, "active_catalog_changed":false, "originals_included":false,
+        "file_locations_verified":false});
+    let mut marker = OpenOptions::new().create_new(true).write(true).open(destination.join("COMPLETE.json")).map_err(|e| e.to_string())?;
+    serde_json::to_writer_pretty(&mut marker, &report).map_err(|e| e.to_string())?;
+    marker.sync_all().map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({"path":destination, "revision":revision, "active_catalog_changed":false}))
 }
 
 #[tauri::command]
@@ -2080,6 +2170,7 @@ fn run(trace: StartupTrace) -> Result<(), Box<dyn std::error::Error>> {
             catalog_metadata_save,
             catalog_desk_history,
             catalog_desk_backup,
+            catalog_desk_restore_copy,
             remove_source,
             get_autostart,
             set_autostart,
