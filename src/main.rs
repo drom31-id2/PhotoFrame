@@ -1760,8 +1760,8 @@ fn catalog_file_check(db: &Connection, root: &Path) -> Result<serde_json::Value,
 }
 
 #[tauri::command]
-fn catalog_desk_restore_copy(state: tauri::State<'_, AppState>, backup_id: String) -> Result<serde_json::Value, String> {
-    let _live_guard = state.db.lock().map_err(|_| "database lock poisoned".to_string())?;
+fn catalog_desk_restore_copy(state: tauri::State<'_, AppState>, backup_id: String, activate: Option<bool>) -> Result<serde_json::Value, String> {
+    let mut live_guard = state.db.lock().map_err(|_| "database lock poisoned".to_string())?;
     let session = state.desk_test_id.ok_or("Доступно только в тестовой сессии.")?;
     let root = state.desk_test_root.as_ref().ok_or("Нет тестового источника.")?;
     let hashes = state.desk_test_hashes.as_deref().ok_or("Нет контрольных хешей.")?;
@@ -1810,7 +1810,86 @@ fn catalog_desk_restore_copy(state: tauri::State<'_, AppState>, backup_id: Strin
     let mut marker = OpenOptions::new().create_new(true).write(true).open(destination.join("COMPLETE.json")).map_err(|e| e.to_string())?;
     serde_json::to_writer_pretty(&mut marker, &report).map_err(|e| e.to_string())?;
     marker.sync_all().map_err(|e| e.to_string())?;
+    if activate.unwrap_or(false) {
+        let result = activate_desk_catalog(&state, &mut live_guard, &output, &manifest, &file_check, revision)?;
+        return Ok(serde_json::json!({"path":destination, "revision":result.0, "active_catalog_changed":true, "file_check":file_check, "safety_backup":result.1}));
+    }
     Ok(serde_json::json!({"path":destination, "revision":revision, "active_catalog_changed":false, "file_check":file_check}))
+}
+
+// Activation is deliberately restricted to a synthetic catalog whose file
+// mapping AND journal are unchanged. Restoring an older physical layout is
+// not supported; the detached recovery artifact remains available.
+fn catalog_mapping(db: &Connection) -> Result<Vec<(String,String,String,String,u64,String)>, String> {
+    let mut stmt = db.prepare("SELECT uid,source_id,rel_path,sha256,size,status FROM photos ORDER BY uid").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>,_>>().map_err(|e| e.to_string())
+}
+
+fn activate_desk_catalog(state: &AppState, live: &mut Connection, output: &Path, manifest: &serde_json::Value, file_check: &serde_json::Value, old_revision: u64) -> Result<(u64, PathBuf), String> {
+    let (root, _) = desk_test_catalog_root(state, live)?;
+    if state.lan_enabled || file_check["all_matched"].as_bool() != Some(true) {
+        return Err("Активация запрещена: источник или файлы не подтверждены.".into());
+    }
+    let journals = state.data_dir.join("organization-journals");
+    let records = organization::desk_journal_entries(&root, &journals).map_err(|e| e.to_string())?;
+    if records.iter().any(|r| r.state == "pending") || serde_json::to_value(&records).map_err(|e| e.to_string())? != manifest["journal_summary"] {
+        return Err("История файловых операций изменилась; доступно только отдельное восстановление.".into());
+    }
+    organization::desk_undo_stack(&root, &journals).map_err(|e| e.to_string())?;
+    let restored = Connection::open_with_flags(output, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
+    if catalog_mapping(live)? != catalog_mapping(&restored)? {
+        return Err("Состав или расположение файлов изменились.".into());
+    }
+    for key in ["library_id", "generation", "schema_version"] {
+        if meta(live, key).map_err(|e| e.to_string())? != meta(&restored, key).map_err(|e| e.to_string())? {
+            return Err("Несовместимая идентичность или схема каталога.".into());
+        }
+    }
+    let revision = photoframe_sync::revision(live).map_err(|e| e.to_string())?;
+    let next = revision.max(old_revision).checked_add(1).filter(|n| *n <= i64::MAX as u64).ok_or("Переполнение ревизии.")?;
+    // Use a separate staged database; never change the original backup.
+    let mut staged = Connection::open_in_memory().map_err(|e| e.to_string())?;
+    let page_size: u32 = restored.query_row("PRAGMA page_size", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    staged.pragma_update(None, "page_size", page_size).map_err(|e| e.to_string())?;
+    {
+        let backup = rusqlite::backup::Backup::new(&restored, &mut staged).map_err(|e| e.to_string())?;
+        if !matches!(backup.step(-1).map_err(|e| e.to_string())?, rusqlite::backup::StepResult::Done) {
+            return Err("Не удалось подготовить каталог.".into());
+        }
+    }
+    staged.execute("UPDATE meta SET value=?1 WHERE key='revision'", [next.to_string()]).map_err(|e| e.to_string())?;
+    let hashes = state.desk_test_hashes.as_deref().ok_or("Нет контрольных хешей.")?;
+    catalog_backup_validate(&staged, &root, hashes, next)?;
+    // Save the current catalog before modifying the live connection.
+    let safety = state.data_dir.join(format!("catalog-backup-{}", Uuid::new_v4()));
+    std::fs::create_dir(&safety).map_err(|e| e.to_string())?;
+    let safety_db = safety.join("catalog.sqlite3");
+    live.backup(rusqlite::DatabaseName::Main, &safety_db, None).map_err(|e| e.to_string())?;
+    let verified = Connection::open_with_flags(&safety_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
+    catalog_backup_validate(&verified, &root, hashes, revision)?;
+    drop(verified);
+    OpenOptions::new().write(true).open(&safety_db).map_err(|e| e.to_string())?.sync_all().map_err(|e| e.to_string())?;
+    let safety_manifest = serde_json::json!({"kind":"catalog-only-synthetic-backup-v2","session":state.desk_test_id,
+        "source":root,"revision":revision,"sha256":catalog_backup_hash(&safety_db)?,
+        "journal_summary":records,"integrity":"ok","originals_included":false});
+    let mut marker = OpenOptions::new().create_new(true).write(true).open(safety.join("COMPLETE.json")).map_err(|e| e.to_string())?;
+    serde_json::to_writer_pretty(&mut marker,&safety_manifest).map_err(|e| e.to_string())?;
+    marker.sync_all().map_err(|e| e.to_string())?;
+    desk_verify_volume(&state.data_dir,&root,state.desk_test_id.ok_or("Нет сессии.")?)?;
+    if catalog_file_check(&staged,&root)?["all_matched"].as_bool() != Some(true) {
+        return Err("Файлы изменились во время подготовки.".into());
+    }
+    state.scan_ok.store(false, Ordering::Release);
+    {
+        let backup = rusqlite::backup::Backup::new(&staged, live).map_err(|e| e.to_string())?;
+        if !matches!(backup.step(-1).map_err(|e| e.to_string())?, rusqlite::backup::StepResult::Done) {
+            return Err("Активация не завершилась; запись остановлена.".into());
+        }
+    }
+    catalog_backup_validate(live,&root,hashes,next)?;
+    state.scan_ok.store(true, Ordering::Release);
+    Ok((next,safety))
 }
 
 #[tauri::command]
