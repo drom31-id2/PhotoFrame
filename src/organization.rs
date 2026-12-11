@@ -765,10 +765,30 @@ fn rename_open_file_no_replace(file: &File, destination: &Path) -> Result<(), Er
 }
 
 #[cfg(windows)]
+fn guarded_exfat_fingerprint(path: &Path) -> Result<(File, Fingerprint), Error> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let guard = OpenOptions::new().read(true).access_mode(0x80000000 | 0x00010000)
+        .share_mode(0x00000001).custom_flags(0x00200000).open(path)?;
+    let metadata = guard.metadata()?;
+    if is_reparse(&metadata) || !metadata.is_file() || !is_exfat(path)? {
+        return Err(Error::Unsafe("expected a regular exFAT file".into()));
+    }
+    let fingerprint = file_fingerprint(path)?;
+    if file_object_id_from_handle(&guard, &metadata)? != fingerprint.object_id {
+        return Err(Error::Conflict("exFAT object changed while opening".into()));
+    }
+    Ok((guard, fingerprint))
+}
+
+#[cfg(not(windows))]
+fn guarded_exfat_fingerprint(_path: &Path) -> Result<(File, Fingerprint), Error> {
+    Err(Error::Unsafe("Windows exFAT identity is unavailable".into()))
+}
+
+#[cfg(windows)]
 fn exfat_move_under_lock(
     root: &Path, header: &CatalogHeader, expected: &Fingerprint, journal: &mut File,
 ) -> Result<File, Error> {
-    use std::os::windows::fs::OpenOptionsExt;
     validate_exfat_relative_path(&header.from)?;
     validate_exfat_relative_path(&header.to)?;
     if header.from.extension().map(|s| s.to_string_lossy().to_ascii_lowercase())
@@ -778,12 +798,8 @@ fn exfat_move_under_lock(
     let source = checked_path(root, &header.from, false)?;
     let destination = checked_path(root, &header.to, true)?;
     // GENERIC_READ | DELETE; permit readers only; open the object, not a link.
-    let guard = OpenOptions::new().read(true).access_mode(0x80000000 | 0x00010000)
-        .share_mode(0x00000001).custom_flags(0x00200000).open(&source)?;
-    let metadata = guard.metadata()?;
-    if is_reparse(&metadata) || !metadata.is_file()
-        || file_object_id_from_handle(&guard, &metadata)? != expected.object_id
-        || file_fingerprint(&source)? != *expected {
+    let (guard, actual) = guarded_exfat_fingerprint(&source)?;
+    if actual != *expected {
         return Err(Error::Conflict("exFAT source changed before rename".into()));
     }
     append_catalog_record(journal, &CatalogRecord::ExfatPrepared { fingerprint: expected.clone() })?;
@@ -958,6 +974,13 @@ pub fn catalog_move(
         }],
     };
     preview(&root, &plan)?;
+    let destination_indexed: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM photos WHERE source_id=?1 AND rel_path=?2 AND status='active' AND uid<>?3)",
+        params![source_id, normalized_rel(to), uid], |row| row.get(0),
+    )?;
+    if destination_indexed {
+        return Err(Error::Conflict("destination path is already indexed".into()));
+    }
     let directory = journal_dir.as_ref();
     if let Ok(metadata) = fs::symlink_metadata(directory) {
         if is_reparse(&metadata) || !metadata.is_dir() {
@@ -1176,7 +1199,11 @@ fn recover_exfat_catalog(
     let target_exists = exists_no_follow(&dst)?;
     let mut journal = OpenOptions::new().read(true).write(true).open(manifest)?;
     if source_exists && !target_exists && moved.is_none() && !applied
-        && db_path == normalized_rel(&header.from) && file_fingerprint(&src)? == *prepared {
+        && db_path == normalized_rel(&header.from) {
+        let (_guard, actual) = guarded_exfat_fingerprint(&src)?;
+        if actual != *prepared {
+            return Err(Error::Conflict("exFAT original identity changed during recovery".into()));
+        }
         journal.set_len(valid_len)?;
         journal.seek(SeekFrom::End(0))?;
         journal.sync_all()?;
@@ -1186,7 +1213,11 @@ fn recover_exfat_catalog(
         if let Some(expected) = moved {
             // A confirmed new fingerprint is mandatory. Even a byte-identical
             // file cannot substitute for an unrecorded post-rename identity.
-            if file_fingerprint(&dst)? == *expected && is_exfat(&dst)? {
+            let (_guard, actual) = guarded_exfat_fingerprint(&dst)?;
+            if actual == *expected {
+                if exists_no_follow(&src)? {
+                    return Err(Error::Conflict("exFAT source reappeared during recovery".into()));
+                }
                 if db_path == normalized_rel(&header.from) {
                     update_catalog_path(conn, header, &header.from, &header.to, true)?;
                 } else if db_path != normalized_rel(&header.to) {
@@ -1468,6 +1499,72 @@ mod tests {
         let other = tempdir().unwrap();
         assert!(matches!(rollback(other.path(), j), Err(Error::Unsafe(_))));
     }
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires explicitly selected synthetic exFAT directory"]
+    fn exfat_catalog_recovery_requires_recorded_new_identity() {
+        let volume_dir = PathBuf::from(std::env::var_os("PFS_TEST_TEMP_DIR")
+            .expect("Set PFS_TEST_TEMP_DIR to an existing isolated exFAT test directory"));
+        let photos = tempfile::tempdir_in(volume_dir).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let root = photos.path().canonicalize().unwrap();
+        let source = root.join("first.png");
+        let target = root.join("organized/longer-renamed.png");
+        let duplicate = root.join("second.png");
+        image::RgbImage::from_pixel(8, 6, image::Rgb([12, 34, 56])).save(&source).unwrap();
+        fs::copy(&source, &duplicate).unwrap();
+        assert!(is_exfat(&source).unwrap(), "test source is not exFAT");
+        let database = data.path().join("synthetic.sqlite3");
+        let journal_dir = data.path().join("journals");
+        fs::create_dir(&journal_dir).unwrap();
+        let mut conn = Connection::open(&database).unwrap();
+        assert!(!is_exfat(&database).unwrap(), "recovery test DB should be on separate non-exFAT storage");
+        crate::init(&conn).unwrap();
+        let (source_id, count) = crate::scan_additional_source(&mut conn, &root).unwrap();
+        assert_eq!(count, 2);
+        let uid: String = conn.query_row(
+            "SELECT uid FROM photos WHERE source_id=?1 AND rel_path='first.png'",
+            [&source_id], |row| row.get(0),
+        ).unwrap();
+        let fingerprint = file_fingerprint(&source).unwrap();
+        let id = Uuid::new_v4().to_string();
+        let (manifest, _) = catalog_paths(&journal_dir, &id);
+        let header = CatalogHeader {
+            id: id.clone(), root: root.clone(), source_id: source_id.clone(), uid: uid.clone(),
+            from: "first.png".into(), to: "organized/longer-renamed.png".into(),
+            sha256: fingerprint.sha256.clone(), size: fingerprint.size,
+        };
+        {
+            let _lock = acquire_root_lock(&root).unwrap();
+            let mut journal = OpenOptions::new().create_new(true).write(true).open(&manifest).unwrap();
+            append_catalog_record(&mut journal, &CatalogRecord::Header { header: header.clone() }).unwrap();
+            let _guard = exfat_move_under_lock(&root, &header, &fingerprint, &mut journal).unwrap();
+        }
+        assert!(!source.exists());
+        assert!(target.is_file() && duplicate.is_file());
+        let recorded = fs::read(&manifest).unwrap();
+        let last = recorded[..recorded.len() - 1].iter().rposition(|b| *b == b'\n').unwrap() + 1;
+        let mut torn = recorded[..last].to_vec();
+        torn.extend_from_slice(b"{\"record\":\"ExfatMov");
+        // Only in this disposable fixture: model a lost post-rename marker.
+        fs::write(&manifest, torn).unwrap();
+        drop(conn);
+        let mut conn = Connection::open(&database).unwrap();
+        assert!(matches!(recover_catalog_moves(&mut conn, &journal_dir), Err(Error::Conflict(_))));
+        assert_eq!(current_catalog_row(&conn, &source_id, &uid).unwrap().0, "first.png");
+        assert!(!source.exists() && target.is_file() && duplicate.is_file());
+        // Restore the captured, genuine marker in the synthetic test only.
+        fs::write(&manifest, recorded).unwrap();
+        assert_eq!(recover_catalog_moves(&mut conn, &journal_dir).unwrap(), 1);
+        assert_eq!(recover_catalog_moves(&mut conn, &journal_dir).unwrap(), 0);
+        assert_eq!(current_catalog_row(&conn, &source_id, &uid).unwrap().0, "organized/longer-renamed.png");
+        undo_catalog_move(&mut conn, &root, &journal_dir, &id).unwrap();
+        assert_eq!(current_catalog_row(&conn, &source_id, &uid).unwrap().0, "first.png");
+        assert!(source.is_file() && duplicate.is_file() && !target.exists());
+        assert_eq!(file_fingerprint(&source).unwrap().sha256, fingerprint.sha256);
+        assert_eq!(file_fingerprint(&duplicate).unwrap().sha256, fingerprint.sha256);
+    }
+
     #[cfg(unix)]
     #[test]
     fn rejects_symlink() {
