@@ -569,3 +569,9 @@ body[data-pf-palette="retro"] #viewer.pf-frame-mode .vw-body{background:#152626!
 .pf-city-results{display:grid;gap:6px}
 @media(max-width:640px){.pf-frame-clock{left:16px;bottom:80px;max-width:56vw}.pf-frame-shot{right:16px;bottom:80px;max-width:38vw}.pf-frame-capsule{bottom:14px}.pf-frame-settings{top:12px;right:12px;width:calc(100% - 24px);max-height:calc(100% - 24px)}}
 @media(prefers-reduced-motion:reduce){#viewer .cover-side,#viewer .cover-side img,#viewer #cover-flow,#viewer .pf-photo-backdrop,#viewer .pf-photo-backdrop img{transition:none!important}}
+
+/* Desk action controls: uniform circular outline icons, existing palette. */
+#app .desk-tray .desk-head > button.pf-desk-icon {box-sizing:border-box!important;width:40px!important;height:40px!important;min-width:40px!important;min-height:40px!important;max-width:40px!important;padding:0!important;flex:0 0 40px!important;display:inline-grid!important;place-items:center!important;border-radius:50%!important;line-height:1!important;}
+#app .desk-tray .desk-head > button.pf-desk-icon svg {display:block;width:20px;height:20px;flex:none;pointer-events:none;}
+#app .desk-tray .desk-head > button.pf-desk-icon:disabled {opacity:.38!important;cursor:default!important;}
+#app .desk-tray .desk-head > button.pf-desk-icon:focus-visible {outline:2px solid currentColor;outline-offset:2px;}
