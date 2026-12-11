@@ -88,26 +88,28 @@ if ((window.__TAURI__ && /^http:\/\/127\.0\.0\.1:\d+$/.test(window.__PFS_API_BAS
   };
   window.pfDeskHistory=async()=>{
     const dialog=document.createElement('dialog');dialog.className='pf-physical-dialog pf-batch-dialog';
-    dialog.innerHTML='<h2>История файловых операций</h2><p>Журнал подтверждённых действий и восстановления.</p><div data-session class="pf-history-session"></div><div class="pf-history-rows" data-history role="status">Загрузка…</div><p data-feedback role="status"></p><div class="pf-physical-buttons"><button type="button" data-undo disabled>Отменить последний файл</button><button type="button" data-backup>Копия каталога</button><button type="button" data-restore>Восстановить отдельно</button><button type="button" data-close>Закрыть</button></div>';
-    document.body.append(dialog);const history=dialog.querySelector('[data-history]'),feedback=dialog.querySelector('[data-feedback]'),backup=dialog.querySelector('[data-backup]'),close=dialog.querySelector('[data-close]'),undoButton=dialog.querySelector('[data-undo]'),restore=dialog.querySelector('[data-restore]');let busy=false,last=null,backupId='';
+    dialog.innerHTML='<h2>История файловых операций</h2><p>Журнал подтверждённых действий и восстановления.</p><div data-session class="pf-history-session"></div><div class="pf-history-rows" data-history role="status">Загрузка…</div><p data-feedback role="status"></p><div class="pf-physical-buttons"><button type="button" data-undo disabled>Отменить последний файл</button><button type="button" data-backup>Копия каталога</button><button type="button" data-restore>Восстановить отдельно</button><button type="button" data-activate>Активировать копию</button><button type="button" data-close>Закрыть</button></div>';
+    document.body.append(dialog);const history=dialog.querySelector('[data-history]'),feedback=dialog.querySelector('[data-feedback]'),backup=dialog.querySelector('[data-backup]'),close=dialog.querySelector('[data-close]'),undoButton=dialog.querySelector('[data-undo]'),restore=dialog.querySelector('[data-restore]'),activateButton=dialog.querySelector('[data-activate]');let busy=false,last=null,backupId='';
     close.onclick=()=>{if(!busy)dialog.close();};dialog.addEventListener('cancel',e=>{if(busy)e.preventDefault();});
     backup.onclick=async()=>{if(busy)return;busy=true;backup.disabled=close.disabled=true;feedback.textContent='Создание копии…';
       try{const path=await invoke('catalog_desk_backup');backupId=(path.match(/catalog-backup-([a-f0-9-]{36})$/i)||[])[1]||'';feedback.textContent='Копия SQLite проверена: '+path+' · оригиналы не входят в копию.';}
       catch(e){feedback.textContent='Ошибка: '+(e.message||e);}
       finally{busy=false;backup.disabled=close.disabled=false;}
     };
-    restore.onclick=async()=>{
+    const restoreCatalog=async activate=>{
       if(busy)return;
       const id=window.prompt('UUID резервной копии из папки catalog-backup-…',backupId);
       if(id===null)return;
       if(!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id.trim())){feedback.textContent='Укажите UUID копии.';return;}
-      if(!window.confirm('Создать отдельный восстановленный каталог? Рабочая база и фотографии не изменятся. Пути и содержимое снимков будут проверены.'))return;
-      busy=true;restore.disabled=backup.disabled=close.disabled=undoButton.disabled=true;
+      if(!window.confirm(activate?'Заменить только тестовый каталог проверенной копией? Текущие правки каталога будут отменены, но сохранится страховочная копия. Фотографии не изменятся.':'Создать отдельный восстановленный каталог? Рабочая база и фотографии не изменятся. Пути и содержимое снимков будут проверены.'))return;
+      busy=true;activateButton.disabled=restore.disabled=backup.disabled=close.disabled=undoButton.disabled=true;
       feedback.textContent='Проверка и восстановление копии…';
-      try{const result=await invoke('catalog_desk_restore_copy',{backupId:id.trim()});const check=result.file_check;feedback.textContent='Отдельный каталог восстановлен: '+result.path+' · ревизия '+result.revision+'. Рабочая база не изменена. '+(check?.all_matched?'Все снимки совпали ('+check.matched+').': 'Несовпадения: '+(check?.issues||[]).map(issue=>issue.path+' — '+issue.reason).join('; '));}
+      try{const result=await invoke('catalog_desk_restore_copy',{backupId:id.trim(),activate});const check=result.file_check;if(result.active_catalog_changed){feedback.textContent='Тестовый каталог активирован · ревизия '+result.revision+'. Страховочная копия: '+result.safety_backup;await loadPhotos();await refresh();}else feedback.textContent='Отдельный каталог восстановлен: '+result.path+' · ревизия '+result.revision+'. Рабочая база не изменена. '+(check?.all_matched?'Все снимки совпали ('+check.matched+').': 'Несовпадения: '+(check?.issues||[]).map(issue=>issue.path+' — '+issue.reason).join('; '));}
       catch(e){feedback.textContent='Ошибка: '+(e.message||e);}
-      finally{busy=false;restore.disabled=backup.disabled=close.disabled=false;undoButton.disabled=!last;}
+      finally{busy=false;activateButton.disabled=restore.disabled=backup.disabled=close.disabled=false;undoButton.disabled=!last;}
     };
+    restore.onclick=()=>restoreCatalog(false);
+    activateButton.onclick=()=>restoreCatalog(true);
     const closed=new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));dialog.showModal();
     const refresh=async()=>{
       try{const data=await invoke('catalog_desk_history');const rows=data.entries;last=data.last||null;undoButton.disabled=!last;
