@@ -803,6 +803,8 @@ fn router(state: AppState) -> Router {
         .route("/", get(desktop))
         .route("/app.js", get(desktop_js))
         .route("/app.css", get(desktop_css))
+        .route("/ipad/desk/", get(|| async { Html(include_str!("../ipad/desk.html")) }))
+        .route("/ipad/desk.js", get(|| async { ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], include_str!("../ipad/desk.js")) }))
         .route("/ipad/", get(ipad))
         .route("/ipad/app.js", get(ipad_js))
         .route("/ipad/styles.css", get(ipad_css))
