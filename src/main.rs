@@ -1,0 +1,1880 @@
+mod browser_fallback;
+mod windows_token;
+
+use axum::{
+    extract::{ConnectInfo, Query, Request, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
+    routing::{delete, get, put},
+    Json, Router,
+};
+use photoframe_sync::organization::{
+    Move as OrganizationMove, Options as OrganizationOptions, Plan as OrganizationPlan,
+};
+use photoframe_sync::{
+    add_album_photo, album_photo_ids, create_album, create_virtual_album, date_memories,
+    deactivate_source, delete_album, exact_duplicates, generate_media_for_source,
+    generate_media_for_source_with_progress, init, list_albums, meta, organization,
+    page_with_folders, perceptual_duplicates, registered_source_roots, remove_album_photo,
+    resolve_preview, scan, scan_additional_source, scan_additional_source_with_progress,
+    scan_registered_root, scan_registered_root_with_progress, scan_with_progress, timeline,
+    validate_preview_jpeg, virtual_album_photo_ids, VirtualAlbumRule, MAX_PREVIEW_BYTES,
+};
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{File, OpenOptions},
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, RwLock,
+    },
+};
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    webview::WebviewWindowBuilder,
+    Manager, WindowEvent,
+};
+use tauri_plugin_autostart::ManagerExt as AutostartManagerExt;
+use tauri_plugin_dialog::DialogExt;
+use tokio::io::AsyncReadExt;
+use uuid::Uuid;
+
+#[derive(Clone, Serialize)]
+struct ScanProgress {
+    active: bool,
+    phase: String,
+    files_processed: usize,
+    bytes_hashed: u64,
+    total_files: Option<usize>,
+    message: Option<String>,
+}
+
+impl Default for ScanProgress {
+    fn default() -> Self {
+        Self {
+            active: false,
+            phase: "idle".into(),
+            files_processed: 0,
+            bytes_hashed: 0,
+            total_files: None,
+            message: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct AppState {
+    db: Arc<Mutex<Connection>>,
+    root: Arc<RwLock<Option<PathBuf>>>,
+    scan_ok: Arc<AtomicBool>,
+    scan_progress: Arc<RwLock<ScanProgress>>,
+    organization_root: Arc<RwLock<Option<PathBuf>>>,
+    data_dir: PathBuf,
+    api_port: u16,
+    lan_enabled: bool,
+    pairing_token: Arc<RwLock<Option<String>>>,
+    _catalog_lock: Arc<File>,
+}
+
+fn publish_scan_progress(state: &AppState, progress: ScanProgress) {
+    if let Ok(mut current) = state.scan_progress.write() {
+        *current = progress;
+    }
+}
+
+fn scan_progress(
+    active: bool,
+    phase: &str,
+    files: usize,
+    bytes: u64,
+    total: Option<usize>,
+    message: Option<String>,
+) -> ScanProgress {
+    ScanProgress {
+        active,
+        phase: phase.into(),
+        files_processed: files,
+        bytes_hashed: bytes,
+        total_files: total,
+        message,
+    }
+}
+
+#[derive(Deserialize)]
+struct Paging {
+    page_size: Option<usize>,
+    include_folder: Option<bool>,
+    cursor: Option<String>,
+    library_id: Option<String>,
+    generation: Option<String>,
+    revision: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct FavoriteUpdate {
+    favorite: bool,
+}
+
+#[derive(Deserialize)]
+struct CreateAlbumRequest {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct CreateVirtualAlbumRequest {
+    name: String,
+    rule: VirtualAlbumRule,
+}
+
+#[derive(Deserialize)]
+struct MemoryQuery {
+    month_day: Option<String>,
+    before_year: Option<i32>,
+}
+
+#[derive(Deserialize)]
+struct AlbumPaging {
+    offset: Option<usize>,
+    page_size: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct OrganizationPreview {
+    valid: bool,
+    moves: Vec<OrganizationMove>,
+    error: Option<String>,
+    conflicts: Vec<String>,
+}
+
+async fn desktop() -> Html<&'static str> {
+    Html(include_str!("../apps/desktop/index.html"))
+}
+async fn desktop_js() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../apps/desktop/app.js"),
+    )
+}
+async fn desktop_css() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        include_str!("../apps/desktop/app.css"),
+    )
+}
+async fn ipad() -> Html<&'static str> {
+    Html(include_str!("../ipad/index.html"))
+}
+async fn ipad_js() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../ipad/app.js"),
+    )
+}
+async fn ipad_css() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        include_str!("../ipad/styles.css"),
+    )
+}
+
+async fn health(State(s): State<AppState>) -> impl IntoResponse {
+    let ready = s.scan_ok.load(Ordering::Acquire);
+    Json(serde_json::json!({
+        "ok": ready,
+        "status": if ready { "ready" } else { "degraded" },
+        "architecture": "A",
+        "api_origin": format!("http://127.0.0.1:{}", s.api_port),
+        "source_configured": s.root.read().map(|r| r.is_some()).unwrap_or(false),
+        "message": if ready { "Catalog scan completed" } else { "Choose an available photo folder; no missing-file evidence has been inferred" }
+    }))
+}
+
+async fn scan_progress_api(State(s): State<AppState>) -> impl IntoResponse {
+    match s.scan_progress.read() {
+        Ok(progress) => Json(progress.clone()).into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "scan progress unavailable",
+        )
+            .into_response(),
+    }
+}
+
+async fn snapshot(
+    State(s): State<AppState>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    Query(q): Query<Paging>,
+) -> Result<Response, (StatusCode, String)> {
+    let include_folder = q.include_folder.unwrap_or(false);
+    if include_folder && !is_loopback_peer(remote) {
+        return Err((StatusCode::FORBIDDEN, "folder data is local-only".into()));
+    }
+    let db =
+        s.db.lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock".into()))?;
+    let exp = match (q.library_id, q.generation, q.revision) {
+        (Some(l), Some(g), Some(r)) => Some((l, g, r)),
+        (None, None, None) => None,
+        _ => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "identity tuple must be complete".into(),
+            ))
+        }
+    };
+    let snapshot = page_with_folders(
+        &db,
+        q.cursor.as_deref(),
+        q.page_size.unwrap_or(100),
+        exp,
+        include_folder,
+    )
+    .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
+    drop(db);
+    let mut response = Json(snapshot).into_response();
+    if include_folder {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    Ok(response)
+}
+
+async fn sources_api(
+    State(s): State<AppState>,
+) -> Result<Json<Vec<photoframe_sync::SourceRoot>>, (StatusCode, String)> {
+    let db =
+        s.db.lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock".into()))?;
+    registered_source_roots(&db)
+        .map(Json)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
+}
+
+async fn albums_api(
+    State(s): State<AppState>,
+) -> Result<Json<Vec<photoframe_sync::AlbumSummary>>, (StatusCode, String)> {
+    let db =
+        s.db.lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock".into()))?;
+    list_albums(&db)
+        .map(|albums| {
+            Json(
+                albums
+                    .into_iter()
+                    .filter(|album| album.kind == "manual")
+                    .collect(),
+            )
+        })
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
+}
+
+async fn virtual_albums_api(
+    State(s): State<AppState>,
+) -> Result<Json<Vec<photoframe_sync::AlbumSummary>>, (StatusCode, String)> {
+    let db =
+        s.db.lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock".into()))?;
+    list_albums(&db)
+        .map(|albums| {
+            Json(
+                albums
+                    .into_iter()
+                    .filter(|album| album.kind == "virtual")
+                    .collect(),
+            )
+        })
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
+}
+
+async fn create_virtual_album_api(
+    State(s): State<AppState>,
+    Json(request): Json<CreateVirtualAlbumRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
+    if !s.scan_ok.load(Ordering::Acquire) {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "library is not fully validated".into(),
+        ));
+    }
+    let db =
+        s.db.lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock".into()))?;
+    let id = create_virtual_album(&db, &request.name, &request.rule)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({"album_id": id})),
+    ))
+}
+
+async fn virtual_album_photos_api(
+    State(s): State<AppState>,
+    axum::extract::Path(album_id): axum::extract::Path<String>,
+    Query(query): Query<AlbumPaging>,
+) -> Result<Json<Vec<String>>, (StatusCode, String)> {
+    let db =
+        s.db.lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock".into()))?;
+    virtual_album_photo_ids(
+        &db,
+        &album_id,
+        query.offset.unwrap_or(0),
+        query.page_size.unwrap_or(100),
+    )
+    .map(Json)
+    .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))
+}
+
+async fn memories_api(
+    State(s): State<AppState>,
+    Query(query): Query<MemoryQuery>,
+) -> Result<Json<Vec<photoframe_sync::DateMemory>>, (StatusCode, String)> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let today = photoframe_sync::utc_date(now);
+    let month_day = query.month_day.unwrap_or_else(|| today[5..].to_string());
+    let current_year = today[..4].parse::<i32>().unwrap_or(1970);
+    let before_year = query.before_year.unwrap_or(current_year);
+    let db =
+        s.db.lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock".into()))?;
+    date_memories(&db, &month_day, before_year)
+        .map(Json)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))
+}
+
+async fn create_album_api(
+    State(s): State<AppState>,
+    Json(request): Json<CreateAlbumRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, String)> {
+    if !s.scan_ok.load(Ordering::Acquire) {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "library is not fully validated".into(),
+        ));
+    }
+    let db =
+        s.db.lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock".into()))?;
+    let id = create_album(&db, &request.name)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({"album_id": id})),
+    ))
+}
+
+async fn album_photos_api(
+    State(s): State<AppState>,
+    axum::extract::Path(album_id): axum::extract::Path<String>,
+    Query(query): Query<AlbumPaging>,
+) -> Result<Json<Vec<String>>, (StatusCode, String)> {
+    let db =
+        s.db.lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock".into()))?;
+    album_photo_ids(
+        &db,
+        &album_id,
+        query.offset.unwrap_or(0),
+        query.page_size.unwrap_or(100),
+    )
+    .map(Json)
+    .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))
+}
+
+async fn add_album_photo_api(
+    State(s): State<AppState>,
+    axum::extract::Path((album_id, uid)): axum::extract::Path<(String, String)>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    if !s.scan_ok.load(Ordering::Acquire) {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "library is not fully validated".into(),
+        ));
+    }
+    let db =
+        s.db.lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock".into()))?;
+    add_album_photo(&db, &album_id, &uid, 0)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove_album_photo_api(
+    State(s): State<AppState>,
+    axum::extract::Path((album_id, uid)): axum::extract::Path<(String, String)>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let db =
+        s.db.lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock".into()))?;
+    remove_album_photo(&db, &album_id, &uid)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_album_api(
+    State(s): State<AppState>,
+    axum::extract::Path(album_id): axum::extract::Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let db =
+        s.db.lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock".into()))?;
+    delete_album(&db, &album_id)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn timeline_api(
+    State(s): State<AppState>,
+) -> Result<Json<Vec<photoframe_sync::TimelineDay>>, (StatusCode, String)> {
+    let db =
+        s.db.lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock".into()))?;
+    timeline(&db)
+        .map(Json)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
+}
+
+async fn duplicates_api(
+    State(s): State<AppState>,
+) -> Result<Json<Vec<photoframe_sync::ExactDuplicateGroup>>, (StatusCode, String)> {
+    let db =
+        s.db.lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock".into()))?;
+    exact_duplicates(&db)
+        .map(Json)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
+}
+
+async fn perceptual_duplicates_api(
+    State(s): State<AppState>,
+) -> Result<Json<photoframe_sync::PerceptualDuplicateReport>, (StatusCode, String)> {
+    let db =
+        s.db.lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock".into()))?;
+    perceptual_duplicates(&db, 6).map(Json).map_err(|error| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("visual similarity scan unavailable: {error}"),
+        )
+    })
+}
+
+async fn preview(
+    State(s): State<AppState>,
+    axum::extract::Path(uid): axum::extract::Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let (hash, size): (String, u64) = {
+        let db =
+            s.db.lock()
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock".into()))?;
+        db.query_row(
+            "SELECT m.preview_sha256,m.preview_size FROM photo_media m JOIN photos p ON p.uid=m.uid AND p.sha256=m.source_sha256 WHERE p.uid=?1 AND p.status='active'",
+            [uid],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).map_err(|_| (StatusCode::NOT_FOUND, "preview not found".into()))?
+    };
+    let path = resolve_preview(&s.data_dir.join("previews"), &hash)
+        .map_err(|error| (StatusCode::NOT_FOUND, error.to_string()))?;
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|error| (StatusCode::NOT_FOUND, error.to_string()))?;
+    let mut bytes = Vec::new();
+    file.take(size.min(MAX_PREVIEW_BYTES) + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "preview read failed".into(),
+            )
+        })?;
+    let bytes = tokio::task::spawn_blocking(move || {
+        validate_preview_jpeg(&bytes, size, &hash).then_some(bytes)
+    })
+    .await
+    .ok()
+    .flatten()
+    .ok_or_else(|| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "preview integrity check failed".into(),
+        )
+    })?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "image/jpeg"),
+            (header::CACHE_CONTROL, "private, max-age=3600"),
+        ],
+        bytes,
+    ))
+}
+
+async fn set_favorite(
+    State(s): State<AppState>,
+    axum::extract::Path(uid): axum::extract::Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<FavoriteUpdate>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    if !s.scan_ok.load(Ordering::Acquire) {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "source/catalog validation is incomplete".into(),
+        ));
+    }
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok());
+    let api_origin = format!("http://127.0.0.1:{}", s.api_port);
+    if origin != Some(api_origin.as_str()) && origin != Some("http://tauri.localhost") {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "desktop same-origin request required".into(),
+        ));
+    }
+    let mut db =
+        s.db.lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock".into()))?;
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let changed = tx
+        .execute(
+            "UPDATE photos SET favorite=?1 WHERE uid=?2 AND status='active'",
+            rusqlite::params![if request.favorite { 1_i64 } else { 0_i64 }, uid],
+        )
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    if changed == 0 {
+        return Err((StatusCode::NOT_FOUND, "not found".into()));
+    }
+    tx.execute(
+        "UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='revision'",
+        [],
+    )
+    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    tx.commit()
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn asset(
+    State(s): State<AppState>,
+    axum::extract::Path(uid): axum::extract::Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    if !s.scan_ok.load(Ordering::Acquire) {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "source is unavailable or not fully validated".into(),
+        ));
+    }
+    let (root, rel): (PathBuf, String) = {
+        let db =
+            s.db.lock()
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock".into()))?;
+        db.query_row(
+            "SELECT r.canonical_root,p.rel_path FROM photos p JOIN source_roots r ON r.root_id=p.source_id WHERE p.uid=?1 AND p.status='active' AND r.status='active'",
+            [uid],
+            |row| Ok((PathBuf::from(row.get::<_, String>(0)?), row.get(1)?)),
+        )
+        .map_err(|_| (StatusCode::NOT_FOUND, "not found".into()))?
+    };
+    let p = photoframe_sync::resolve_asset(&root, &rel)
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    let file = tokio::fs::File::open(&p)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    let metadata = file
+        .metadata()
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    const MAX_MEDIA_BYTES: u64 = 64 * 1024 * 1024;
+    if metadata.len() > MAX_MEDIA_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "media file exceeds 64 MiB response limit".into(),
+        ));
+    }
+    let content_type = match p
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "tif" | "tiff" => "image/tiff",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        _ => "application/octet-stream",
+    };
+    let mut bytes = Vec::with_capacity(metadata.len().min(MAX_MEDIA_BYTES) as usize);
+    file.take(MAX_MEDIA_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    if bytes.len() as u64 > MAX_MEDIA_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "media file grew beyond 64 MiB response limit".into(),
+        ));
+    }
+    Ok(([(header::CONTENT_TYPE, content_type)], bytes))
+}
+
+fn generate_pairing_token() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+fn is_loopback_peer(remote: SocketAddr) -> bool {
+    remote.ip().is_loopback()
+}
+
+fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .zip(right.iter())
+        .fold(0_u8, |difference, (a, b)| difference | (a ^ b))
+        == 0
+}
+
+fn lan_path_is_local_only(path: &str) -> bool {
+    let path = path.strip_prefix("/api").unwrap_or(path);
+    path == "/v1/sources"
+        || path == "/v1/progress"
+        || path == "/v1/assets"
+        || path.starts_with("/v1/assets/")
+}
+
+async fn lan_auth(
+    State(state): State<AppState>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !state.lan_enabled {
+        return next.run(request).await;
+    }
+    if is_loopback_peer(remote) {
+        return next.run(request).await;
+    }
+    if request.method() != axum::http::Method::GET && request.method() != axum::http::Method::HEAD {
+        return (StatusCode::FORBIDDEN, "LAN pairing is read-only").into_response();
+    }
+    if lan_path_is_local_only(request.uri().path()) {
+        return (
+            StatusCode::FORBIDDEN,
+            "LAN pairing cannot access this local-only endpoint",
+        )
+            .into_response();
+    }
+    let supplied = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    let valid = state
+        .pairing_token
+        .read()
+        .ok()
+        .and_then(|guard| {
+            guard.as_ref().map(|token| {
+                let expected = format!("Bearer {token}");
+                constant_time_equal(supplied.as_bytes(), expected.as_bytes())
+            })
+        })
+        .unwrap_or(false);
+    if !valid {
+        return (StatusCode::UNAUTHORIZED, "pairing token required").into_response();
+    }
+    next.run(request).await
+}
+
+async fn desktop_cors(req: Request, next: Next) -> Response {
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| matches!(*value, "http://tauri.localhost" | "tauri://localhost"))
+        .map(str::to_owned);
+    if req.method() == axum::http::Method::OPTIONS && origin.is_some() {
+        let mut response = StatusCode::NO_CONTENT.into_response();
+        add_tauri_cors_headers(response.headers_mut(), origin.as_deref());
+        return response;
+    }
+    let mut response = next.run(req).await;
+    add_tauri_cors_headers(response.headers_mut(), origin.as_deref());
+    response
+}
+
+fn add_tauri_cors_headers(headers: &mut axum::http::HeaderMap, origin: Option<&str>) {
+    if let Some(origin) = origin {
+        if let Ok(value) = HeaderValue::from_str(origin) {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+            headers.insert(
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                HeaderValue::from_static("GET, PUT, POST, DELETE, OPTIONS"),
+            );
+            headers.insert(
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                HeaderValue::from_static("content-type, authorization"),
+            );
+            headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+        }
+    }
+}
+
+fn router(state: AppState) -> Router {
+    let api = Router::new()
+        .route("/healthz", get(health))
+        .route("/status", get(health))
+        .route("/v1/progress", get(scan_progress_api))
+        .route("/photos", get(snapshot))
+        .route("/timeline", get(timeline_api))
+        .route("/timeline/summary", get(timeline_api))
+        .route("/v1/timeline", get(timeline_api))
+        .route("/v1/sources", get(sources_api))
+        .route("/v1/albums", get(albums_api).post(create_album_api))
+        .route(
+            "/v1/virtual-albums",
+            get(virtual_albums_api).post(create_virtual_album_api),
+        )
+        .route(
+            "/v1/virtual-albums/:album_id/photos",
+            get(virtual_album_photos_api),
+        )
+        .route("/v1/memories", get(memories_api))
+        .route("/v1/albums/:album_id", delete(delete_album_api))
+        .route("/v1/albums/:album_id/photos", get(album_photos_api))
+        .route(
+            "/v1/albums/:album_id/photos/:uid",
+            put(add_album_photo_api).delete(remove_album_photo_api),
+        )
+        .route("/duplicates/exact", get(duplicates_api))
+        .route("/v1/duplicates/exact", get(duplicates_api))
+        .route("/v1/duplicates/perceptual", get(perceptual_duplicates_api))
+        .route("/v1/snapshot", get(snapshot))
+        .route("/v1/photos/:uid/favorite", put(set_favorite))
+        .route("/v1/assets/:uid", get(asset))
+        .route("/v1/previews/:uid", get(preview))
+        .route_layer(middleware::from_fn_with_state(state.clone(), lan_auth));
+
+    Router::new()
+        .route("/", get(desktop))
+        .route("/app.js", get(desktop_js))
+        .route("/app.css", get(desktop_css))
+        .route("/ipad/", get(ipad))
+        .route("/ipad/app.js", get(ipad_js))
+        .route("/ipad/styles.css", get(ipad_css))
+        .nest("/api", api)
+        .layer(middleware::from_fn(desktop_cors))
+        .with_state(state)
+}
+
+fn data_directory() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if let Some(path) = std::env::var_os("PFS_DATA_DIR") {
+        return Ok(PathBuf::from(path));
+    }
+    let exe = std::env::current_exe()?;
+    let parent = exe
+        .parent()
+        .ok_or("executable path has no containing directory")?;
+    Ok(parent.join("PhotoFrameData"))
+}
+
+fn configured_lan_enabled() -> Result<bool, Box<dyn std::error::Error>> {
+    if let Ok(value) = std::env::var("PFS_LAN_ENABLED") {
+        return Ok(matches!(value.as_str(), "1" | "true" | "TRUE" | "yes"));
+    }
+    let database = data_directory()?.join("catalog.sqlite3");
+    if !database.exists() {
+        return Ok(false);
+    }
+    let db = Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    Ok(meta(&db, "lan_enabled")
+        .map(|value| value == "1")
+        .unwrap_or(false))
+}
+
+fn initialize_state(
+    api_port: u16,
+    lan_enabled: bool,
+) -> Result<AppState, Box<dyn std::error::Error>> {
+    let data_dir = data_directory()?;
+    std::fs::create_dir_all(&data_dir)?;
+    let catalog_lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(data_dir.join("catalog.lock"))?;
+    catalog_lock.try_lock()?;
+    let mut db = Connection::open(data_dir.join("catalog.sqlite3"))?;
+    init(&db)?;
+    db.execute(
+        "INSERT OR IGNORE INTO meta(key,value) VALUES('lan_enabled','0')",
+        [],
+    )?;
+    let registered_roots = registered_source_roots(&db)?;
+    let configured_root = std::env::var_os("PFS_SOURCE_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            if registered_roots.is_empty() {
+                return meta(&db, "source_root").ok().map(PathBuf::from);
+            }
+            registered_roots
+                .iter()
+                .find(|source| source.status == "active" && source.root_id == "default")
+                .or_else(|| {
+                    registered_roots
+                        .iter()
+                        .find(|source| source.status == "active")
+                })
+                .map(|source| source.canonical_root.clone())
+        });
+    let scan_ok = if let Some(root) = configured_root.as_ref() {
+        let selected = if meta(&db, "source_root").is_ok() {
+            scan_additional_source(&mut db, root).map(|(source_id, count)| (source_id, count))
+        } else {
+            scan(&mut db, root).map(|count| ("default".to_string(), count))
+        };
+        match selected {
+            Ok((selected_id, _)) => {
+                let mut complete = true;
+                match registered_source_roots(&db) {
+                    Ok(roots) => {
+                        for source in roots.into_iter().filter(|source| source.status == "active") {
+                            let source_result = if source.root_id == selected_id {
+                                Ok(())
+                            } else {
+                                scan_registered_root(
+                                    &mut db,
+                                    &source.root_id,
+                                    &source.canonical_root,
+                                )
+                                .map(|_| ())
+                            };
+                            if let Err(error) = source_result {
+                                eprintln!(
+                                    "Source {} unavailable; existing snapshot retained: {error}",
+                                    source.root_id
+                                );
+                                complete = false;
+                                continue;
+                            }
+                            if let Err(error) = generate_media_for_source(
+                                &db,
+                                &source.root_id,
+                                &source.canonical_root,
+                                &data_dir.join("previews"),
+                            ) {
+                                eprintln!(
+                                    "Media pipeline for source {} reported an error: {error}",
+                                    source.root_id
+                                );
+                                complete = false;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("Could not read registered sources: {error}");
+                        complete = false;
+                    }
+                }
+                complete
+            }
+            Err(error) => {
+                eprintln!("Initial scan failed; catalog retained and service is degraded: {error}");
+                false
+            }
+        }
+    } else {
+        false
+    };
+    Ok(AppState {
+        db: Arc::new(Mutex::new(db)),
+        root: Arc::new(RwLock::new(configured_root)),
+        scan_ok: Arc::new(AtomicBool::new(scan_ok)),
+        scan_progress: Arc::new(RwLock::new(ScanProgress::default())),
+        organization_root: Arc::new(RwLock::new(None)),
+        data_dir,
+        api_port,
+        lan_enabled,
+        pairing_token: Arc::new(RwLock::new(lan_enabled.then(generate_pairing_token))),
+        _catalog_lock: Arc::new(catalog_lock),
+    })
+}
+
+fn bind_listener(
+    lan_enabled: bool,
+) -> Result<(std::net::TcpListener, u16), Box<dyn std::error::Error>> {
+    let port = std::env::var("PFS_PORT")
+        .ok()
+        .map(|value| value.parse::<u16>())
+        .transpose()?
+        .unwrap_or(8000);
+    if port == 0 {
+        return Err("PFS_PORT=0 is not allowed; LAN/client origin must remain stable".into());
+    }
+    let bind_address = if lan_enabled { "0.0.0.0" } else { "127.0.0.1" };
+    let listener = std::net::TcpListener::bind((bind_address, port))?;
+    listener.set_nonblocking(true)?;
+    Ok((listener, port))
+}
+
+async fn serve(listener: tokio::net::TcpListener, state: AppState) -> Result<(), std::io::Error> {
+    serve_router(listener, router(state)).await
+}
+
+async fn serve_router(
+    listener: tokio::net::TcpListener,
+    routes: Router,
+) -> Result<(), std::io::Error> {
+    axum::serve(
+        listener,
+        routes.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+}
+
+fn tray_image() -> tauri::image::Image<'static> {
+    let mut rgba = vec![0_u8; 32 * 32 * 4];
+    for y in 3..29 {
+        for x in 3..29 {
+            let border = x < 6 || x > 25 || y < 6 || y > 25;
+            let i = (y * 32 + x) * 4;
+            if border {
+                rgba[i..i + 4].copy_from_slice(&[48, 143, 99, 255]);
+            } else if (x + y) % 7 < 4 {
+                rgba[i..i + 4].copy_from_slice(&[242, 249, 244, 255]);
+            }
+        }
+    }
+    tauri::image::Image::new_owned(rgba, 32, 32)
+}
+
+fn show_main(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+#[tauri::command]
+async fn choose_source(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog().file().pick_folder(move |selection| {
+        let _ = tx.send(selection);
+    });
+    let selected = rx
+        .await
+        .map_err(|_| "folder picker was cancelled".to_string())?
+        .ok_or_else(|| "folder picker was cancelled".to_string())?;
+    let selected = selected
+        .into_path()
+        .map_err(|error| format!("invalid selected folder: {error}"))?;
+    let mut db = state
+        .db
+        .lock()
+        .map_err(|_| "database lock poisoned".to_string())?;
+    state.scan_ok.store(false, Ordering::Release);
+    publish_scan_progress(&state, scan_progress(true, "hashing", 0, 0, None, None));
+    let progress_state = state.scan_progress.clone();
+    let mut report_hash = |files: usize, bytes: u64| {
+        if let Ok(mut progress) = progress_state.write() {
+            *progress = scan_progress(true, "hashing", files, bytes, None, None);
+        }
+    };
+    let scan_result = if meta(&db, "source_root").is_ok() {
+        scan_additional_source_with_progress(&mut db, &selected, &mut report_hash)
+    } else {
+        scan_with_progress(&mut db, &selected, &mut report_hash)
+            .map(|count| ("default".to_string(), count))
+    };
+    let (source_id, count) = match scan_result {
+        Ok(result) => result,
+        Err(error) => {
+            publish_scan_progress(
+                &state,
+                scan_progress(false, "error", 0, 0, None, Some(error.to_string())),
+            );
+            return Err(error.to_string());
+        }
+    };
+    publish_scan_progress(
+        &state,
+        scan_progress(true, "previews", 0, 0, Some(count), None),
+    );
+    let progress_state = state.scan_progress.clone();
+    let mut report_media = |processed: usize, total: usize| {
+        if let Ok(mut progress) = progress_state.write() {
+            *progress = scan_progress(true, "previews", processed, 0, Some(total), None);
+        }
+    };
+    let preview_result = generate_media_for_source_with_progress(
+        &db,
+        &source_id,
+        &selected,
+        &state.data_dir.join("previews"),
+        &mut report_media,
+    );
+    let preview_count = match preview_result {
+        Ok(count) => count,
+        Err(error) => {
+            publish_scan_progress(
+                &state,
+                scan_progress(false, "error", 0, 0, Some(count), Some(error.to_string())),
+            );
+            return Err(format!("preview processing failed: {error}"));
+        }
+    };
+    let mut complete = true;
+    let roots = registered_source_roots(&db).map_err(|error| error.to_string())?;
+    for source in roots.into_iter().filter(|source| source.status == "active") {
+        if source.root_id == source_id {
+            continue;
+        }
+        let progress_state = state.scan_progress.clone();
+        let mut report_hash = |files: usize, bytes: u64| {
+            if let Ok(mut progress) = progress_state.write() {
+                *progress = scan_progress(true, "hashing", files, bytes, None, None);
+            }
+        };
+        let root_scan = scan_registered_root_with_progress(
+            &mut db,
+            &source.root_id,
+            &source.canonical_root,
+            &mut report_hash,
+        );
+        if let Err(error) = root_scan {
+            eprintln!(
+                "Source {} unavailable; prior entries retained: {error}",
+                source.root_id
+            );
+            complete = false;
+            continue;
+        }
+        publish_scan_progress(&state, scan_progress(true, "previews", 0, 0, None, None));
+        let progress_state = state.scan_progress.clone();
+        let mut report_media = |processed: usize, total: usize| {
+            if let Ok(mut progress) = progress_state.write() {
+                *progress = scan_progress(true, "previews", processed, 0, Some(total), None);
+            }
+        };
+        let media_result = generate_media_for_source_with_progress(
+            &db,
+            &source.root_id,
+            &source.canonical_root,
+            &state.data_dir.join("previews"),
+            &mut report_media,
+        );
+        if let Err(error) = media_result {
+            eprintln!(
+                "Media pipeline for source {} failed: {error}",
+                source.root_id
+            );
+            complete = false;
+        }
+    }
+    let root = selected
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve selected folder: {error}"))?;
+    *state
+        .root
+        .write()
+        .map_err(|_| "source lock poisoned".to_string())? = Some(root);
+    if !complete {
+        publish_scan_progress(&state, scan_progress(false, "incomplete", count, 0, Some(count), Some("Один или несколько источников недоступны; каталог сохранён без предположений об удалении.".into())));
+        return Err(
+            "one or more registered source roots are unavailable; snapshot remains degraded".into(),
+        );
+    }
+    publish_scan_progress(
+        &state,
+        scan_progress(false, "complete", count, 0, Some(count), None),
+    );
+    state.scan_ok.store(true, Ordering::Release);
+    Ok(format!(
+        "Indexed {count} files; generated {preview_count} previews"
+    ))
+}
+
+#[tauri::command]
+async fn choose_organization_root(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog().file().pick_folder(move |selection| {
+        let _ = tx.send(selection);
+    });
+    let selected = rx
+        .await
+        .map_err(|_| "folder picker was cancelled".to_string())?
+        .ok_or_else(|| "folder picker was cancelled".to_string())?
+        .into_path()
+        .map_err(|error| format!("invalid selected folder: {error}"))?;
+    let meta = std::fs::symlink_metadata(&selected).map_err(|error| error.to_string())?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err("Папка организации недоступна или является ссылкой.".into());
+    }
+    let root = selected.canonicalize().map_err(|error| error.to_string())?;
+    *state
+        .organization_root
+        .write()
+        .map_err(|_| "organization root lock poisoned".to_string())? = Some(root.clone());
+    Ok(root.to_string_lossy().into_owned())
+}
+
+fn selected_organization_root(state: &AppState) -> Result<PathBuf, String> {
+    state
+        .organization_root
+        .read()
+        .map_err(|_| "organization root lock poisoned".to_string())?
+        .clone()
+        .ok_or_else(|| "Сначала выберите папку для организации.".into())
+}
+
+#[tauri::command]
+fn preview_organization(
+    state: tauri::State<'_, AppState>,
+    moves: Vec<OrganizationMove>,
+) -> Result<OrganizationPreview, String> {
+    if moves.is_empty() || moves.len() > 500 {
+        return Err("План должен содержать от 1 до 500 перемещений.".into());
+    }
+    let root = selected_organization_root(&state)?;
+    let plan = OrganizationPlan {
+        moves: moves.clone(),
+    };
+    let mut conflicts = Vec::new();
+    for movement in &moves {
+        if let Err(error) = organization::preview(
+            &root,
+            &OrganizationPlan {
+                moves: vec![movement.clone()],
+            },
+        ) {
+            conflicts.push(format!(
+                "{} → {}: {}",
+                movement.from.display(),
+                movement.to.display(),
+                error
+            ));
+        }
+    }
+    let error = organization::preview(&root, &plan)
+        .err()
+        .map(|error| error.to_string());
+    if conflicts.is_empty() {
+        if let Some(message) = error.as_deref() {
+            conflicts.push(message.to_string());
+        }
+    }
+    Ok(OrganizationPreview {
+        valid: error.is_none(),
+        moves,
+        error,
+        conflicts,
+    })
+}
+
+#[tauri::command]
+fn apply_organization(
+    state: tauri::State<'_, AppState>,
+    moves: Vec<OrganizationMove>,
+    confirmed: bool,
+) -> Result<serde_json::Value, String> {
+    if !confirmed {
+        return Err("Операция не подтверждена.".into());
+    }
+    if moves.is_empty() || moves.len() > 500 {
+        return Err("План должен содержать от 1 до 500 перемещений.".into());
+    }
+    let root = selected_organization_root(&state)?;
+    let journal_dir = state.data_dir.join("organization-journals");
+    std::fs::create_dir_all(&journal_dir).map_err(|error| error.to_string())?;
+    let id = Uuid::new_v4();
+    let journal = journal_dir.join(format!("{id}.jsonl"));
+    organization::apply(
+        &root,
+        &OrganizationPlan {
+            moves: moves.clone(),
+        },
+        &OrganizationOptions {
+            allow_writes: true,
+            journal: Some(journal),
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(serde_json::json!({"journal_id": id.to_string(), "moved_count": moves.len()}))
+}
+
+#[tauri::command]
+fn list_organization_journals(state: tauri::State<'_, AppState>) -> Result<Vec<String>, String> {
+    let journal_dir = state.data_dir.join("organization-journals");
+    let entries = match std::fs::read_dir(&journal_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut ids = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let meta = std::fs::symlink_metadata(entry.path()).map_err(|error| error.to_string())?;
+        if meta.is_file() && !meta.file_type().is_symlink() {
+            if let Some(name) = entry.path().file_stem().and_then(|name| name.to_str()) {
+                if entry.path().extension().and_then(|ext| ext.to_str()) == Some("jsonl")
+                    && Uuid::parse_str(name).is_ok()
+                {
+                    ids.push(name.to_string());
+                }
+            }
+        }
+    }
+    ids.sort();
+    Ok(ids)
+}
+
+#[tauri::command]
+fn rollback_organization(
+    state: tauri::State<'_, AppState>,
+    journal_id: String,
+) -> Result<(), String> {
+    let id = Uuid::parse_str(&journal_id)
+        .map_err(|_| "Некорректный идентификатор журнала.".to_string())?;
+    let root = selected_organization_root(&state)?;
+    let journal = state
+        .data_dir
+        .join("organization-journals")
+        .join(format!("{id}.jsonl"));
+    let meta = std::fs::symlink_metadata(&journal).map_err(|error| error.to_string())?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err("Журнал недоступен или не является обычным файлом.".into());
+    }
+    organization::rollback(&root, &journal).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn remove_source(state: tauri::State<'_, AppState>, source_id: String) -> Result<String, String> {
+    let mut db = state
+        .db
+        .lock()
+        .map_err(|_| "database lock poisoned".to_string())?;
+    let _source = registered_source_roots(&db)
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|source| source.root_id == source_id && source.status == "active")
+        .ok_or_else(|| "Источник не найден или уже отключён".to_string())?;
+    state.scan_ok.store(false, Ordering::Release);
+    let removed = deactivate_source(&mut db, &source_id).map_err(|error| error.to_string())?;
+    let roots = registered_source_roots(&db).map_err(|error| error.to_string())?;
+    let active: Vec<_> = roots
+        .into_iter()
+        .filter(|root| root.status == "active")
+        .collect();
+    let mut complete = !active.is_empty();
+    for root in &active {
+        if let Err(error) = scan_registered_root(&mut db, &root.root_id, &root.canonical_root) {
+            eprintln!(
+                "Source {} unavailable after source removal: {error}",
+                root.root_id
+            );
+            complete = false;
+            continue;
+        }
+        if let Err(error) = generate_media_for_source(
+            &db,
+            &root.root_id,
+            &root.canonical_root,
+            &state.data_dir.join("previews"),
+        ) {
+            eprintln!("Media pipeline for source {} failed: {error}", root.root_id);
+            complete = false;
+        }
+    }
+    let selected_root = active
+        .iter()
+        .find(|root| root.root_id == "default")
+        .or_else(|| active.first())
+        .map(|root| root.canonical_root.clone());
+    *state
+        .root
+        .write()
+        .map_err(|_| "source lock poisoned".to_string())? = selected_root;
+    state.scan_ok.store(complete, Ordering::Release);
+    Ok(format!(
+        "Источник отключён; помечено отсутствующими записей: {removed}. Остальные источники: {}.",
+        active.len()
+    ))
+}
+
+#[tauri::command]
+fn get_autostart(app: tauri::AppHandle) -> Result<bool, String> {
+    app.autolaunch().is_enabled().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    let manager = app.autolaunch();
+    if enabled {
+        manager.enable().map_err(|error| error.to_string())
+    } else {
+        manager.disable().map_err(|error| error.to_string())
+    }
+}
+
+#[tauri::command]
+fn set_lan_enabled(state: tauri::State<'_, AppState>, enabled: bool) -> Result<String, String> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| "database lock poisoned".to_string())?;
+    db.execute(
+        "INSERT INTO meta(key,value) VALUES('lan_enabled',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [if enabled { "1" } else { "0" }],
+    ).map_err(|error| error.to_string())?;
+    Ok("Сохранено. Перезапустите приложение, чтобы изменить сетевой интерфейс. В локальной сети передача идёт по незашифрованному HTTP.".into())
+}
+
+#[tauri::command]
+fn get_network_settings(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let pairing_token = state
+        .pairing_token
+        .read()
+        .map_err(|_| "pairing token lock poisoned".to_string())?
+        .clone();
+    Ok(serde_json::json!({
+        "lan_enabled": state.lan_enabled,
+        "pairing_token": pairing_token,
+        "port": state.api_port,
+    }))
+}
+
+#[tauri::command]
+fn rotate_pairing_token(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    if !state.lan_enabled {
+        return Err("LAN is not enabled for this application session".into());
+    }
+    let mut pairing_token = state
+        .pairing_token
+        .write()
+        .map_err(|_| "pairing token lock poisoned".to_string())?;
+    let token = generate_pairing_token();
+    *pairing_token = Some(token.clone());
+    Ok(token)
+}
+
+fn run_headless(
+    listener: std::net::TcpListener,
+    state: AppState,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async move {
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        serve(listener, state).await
+    })?;
+    Ok(())
+}
+
+fn probe_log_file(path: &Path) -> std::io::Result<()> {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map(drop)
+}
+
+fn prepare_file_log(log_dir: &Path, app_name: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(log_dir).map_err(|error| {
+        format!(
+            "create log directory `{}` failed: {error}",
+            log_dir.display()
+        )
+    })?;
+    let log_path = log_dir.join(app_name).with_extension("log");
+    probe_log_file(&log_path).map_err(|error| {
+        format!(
+            "open log file `{}` for append/create failed: {error}",
+            log_path.display()
+        )
+    })?;
+    Ok(log_path)
+}
+
+fn report_logging_diagnostic(message: &str) {
+    use std::io::Write as _;
+    let mut stderr = std::io::stderr().lock();
+    let _ = writeln!(stderr, "PhotoFrame Sync logging: {message}");
+}
+
+fn install_console_logging(app: &tauri::AppHandle) {
+    use tauri_plugin_log::{Target, TargetKind};
+
+    match tauri_plugin_log::Builder::new()
+        .targets([Target::new(TargetKind::Stderr)])
+        .split(app)
+    {
+        Ok((_, max_level, logger)) => match tauri_plugin_log::attach_logger(max_level, logger) {
+            Ok(()) => report_logging_diagnostic("file logging unavailable; stderr fallback active"),
+            Err(error) => report_logging_diagnostic(&format!(
+                "stderr fallback could not attach: {error}; startup will continue"
+            )),
+        },
+        Err(error) => report_logging_diagnostic(&format!(
+            "stderr fallback could not be constructed: {error}; startup will continue"
+        )),
+    }
+}
+
+fn install_application_logging(app: &tauri::AppHandle) {
+    use tauri_plugin_log::{Target, TargetKind};
+
+    let override_dir = std::env::var_os("PFS_STARTUP_LOG_DIR").filter(|value| !value.is_empty());
+    let resolved = match override_dir.as_ref() {
+        Some(path) => Ok(PathBuf::from(path)),
+        None => app.path().app_log_dir(),
+    };
+    let log_dir = match resolved {
+        Ok(path) => path,
+        Err(error) => {
+            report_logging_diagnostic(&format!(
+                "cannot resolve the application log directory: {error}; using stderr"
+            ));
+            install_console_logging(app);
+            return;
+        }
+    };
+    let log_path = match prepare_file_log(&log_dir, &app.package_info().name) {
+        Ok(path) => path,
+        Err(error) => {
+            report_logging_diagnostic(&format!("{error}; using stderr"));
+            install_console_logging(app);
+            return;
+        }
+    };
+
+    let mut builder = tauri_plugin_log::Builder::new();
+    if override_dir.is_some() {
+        builder = builder.targets([Target::new(TargetKind::Folder {
+            path: log_dir,
+            file_name: Some(app.package_info().name.clone()),
+        })]);
+    }
+    match builder.split(app) {
+        Ok((_, max_level, logger)) => match tauri_plugin_log::attach_logger(max_level, logger) {
+            Ok(()) => report_logging_diagnostic(&format!(
+                "file logger active at `{}`",
+                log_path.display()
+            )),
+            Err(error) => report_logging_diagnostic(&format!(
+                "attach file logger for `{}` failed: {error}; startup will continue",
+                log_path.display()
+            )),
+        },
+        Err(error) => {
+            report_logging_diagnostic(&format!(
+                "file logger initialization for `{}` failed: {error}; using stderr",
+                log_path.display()
+            ));
+            install_console_logging(app);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct StartupTrace(Option<Arc<PathBuf>>);
+
+impl StartupTrace {
+    fn open() -> Self {
+        let dir = std::env::var_os("PFS_STARTUP_LOG_DIR")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("LOCALAPPDATA").map(|root| {
+                    PathBuf::from(root)
+                        .join("com.photoframe.sync")
+                        .join("startup")
+                })
+            });
+        let Some(dir) = dir else { return Self(None) };
+        let path = dir.join("startup.log");
+        match std::fs::create_dir_all(&dir).and_then(|()| probe_log_file(&path)) {
+            Ok(()) => Self(Some(Arc::new(path))),
+            Err(error) => {
+                report_logging_diagnostic(&format!(
+                    "журнал запуска `{}` недоступен: {error}",
+                    path.display()
+                ));
+                Self(None)
+            }
+        }
+    }
+
+    fn record(&self, stage: &str, details: &str) {
+        use std::io::Write as _;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let details = details.replace(['\r', '\n'], " ");
+        let line = format!("{now} pid={} {stage} {details}\n", std::process::id());
+        if let Some(path) = self.0.as_ref() {
+            let saved = OpenOptions::new()
+                .append(true)
+                .open(path.as_ref())
+                .and_then(|mut file| file.write_all(line.as_bytes()));
+            if saved.is_ok() {
+                return;
+            }
+        }
+        let _ = std::io::stderr().lock().write_all(line.as_bytes());
+    }
+}
+
+fn main() -> std::process::ExitCode {
+    let trace = StartupTrace::open();
+    trace.record("startup.token", &windows_token::describe_current());
+    let panic_trace = trace.clone();
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        panic_trace.record("panic", &info.to_string());
+        default_hook(info);
+    }));
+    match run(trace.clone()) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            trace.record("startup.failed", &format!("{error:#?}"));
+            report_logging_diagnostic(&format!("запуск невозможен: {error}"));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_in_browser(trace: &StartupTrace) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write as _;
+
+    trace.record(
+        "browser.begin",
+        "локальный браузерный режим; WebView2 и LAN отключены для этого процесса",
+    );
+    let (listener, port) = browser_fallback::BrowserSession::bind()?;
+    trace.record("catalog.begin", "открытие каталога");
+    // Не читаем и не изменяем сохранённый выбор LAN для обычного запуска.
+    let state = initialize_state(port, false)?;
+    trace.record("catalog.ready", "каталог открыт");
+    let (session, open_url) = browser_fallback::BrowserSession::new(port);
+    let routes = session.protect(router(state));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    trace.record(
+        "browser.ready",
+        "HTTP готов на 127.0.0.1; секрет в журнал не записан",
+    );
+    {
+        let mut output = std::io::stdout().lock();
+        writeln!(
+            output,
+            "Скопируйте одноразовый адрес в строку браузера. Остановка сервера: Ctrl+C."
+        )?;
+        writeln!(output, "{open_url}")?;
+        output.flush()?;
+    }
+    runtime.block_on(async move {
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        serve_router(listener, routes).await
+    })?;
+    Ok(())
+}
+
+fn run_webview_probe(trace: StartupTrace) -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_some_and(|path| !path.is_empty()) {
+        return Err(
+            "Для пробы требуется обычное окружение без заданного WEBVIEW2_USER_DATA_FOLDER".into(),
+        );
+    }
+    let profile = std::env::temp_dir().join(format!("PhotoFrame-WebViewProbe-{}", Uuid::new_v4()));
+    std::fs::create_dir(&profile)?;
+    trace.record(
+        "probe.begin",
+        "минимальное окно; каталог PhotoFrame, HTTP-сервер и плагины не загружаются",
+    );
+    let page = tauri::Url::parse("about:blank")?;
+    tauri::Builder::default()
+        .setup(move |app| {
+            let progress = trace.clone();
+            trace.record("probe.webview.begin", "создание минимального WebView2");
+            WebviewWindowBuilder::new(app, "probe", tauri::WebviewUrl::External(page))
+                .title("PhotoFrame — проверка WebView2")
+                .inner_size(560.0, 320.0)
+                .data_directory(profile)
+                .on_page_load(move |window, payload| {
+                    if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+                        progress.record("probe.page.finished", "WebView сообщил о загрузке пустой страницы");
+                        if let Err(error) = window.eval("document.body.textContent = 'WebView2 отрисовал диагностическое окно';") {
+                            progress.record("probe.eval.failed", &error.to_string());
+                        }
+                    }
+                })
+                .build()
+                .map_err(|error| {
+                    trace.record("probe.webview.failed", &format!("{error:#?}"));
+                    error
+                })?;
+            trace.record("probe.webview.created", "конструктор окна завершился без ошибки");
+            Ok(())
+        })
+        .run(tauri::generate_context!())?;
+    Ok(())
+}
+
+fn run(trace: StartupTrace) -> Result<(), Box<dyn std::error::Error>> {
+    match std::env::args_os()
+        .nth(1)
+        .as_deref()
+        .and_then(std::ffi::OsStr::to_str)
+    {
+        Some("--browser") => return run_in_browser(&trace),
+        Some("--probe-webview2") => return run_webview_probe(trace),
+        _ => {}
+    }
+    let headless = std::env::var_os("PFS_HEADLESS").is_some();
+    let mode = if headless {
+        "без окна"
+    } else {
+        "настольный"
+    };
+    trace.record(
+        "startup.begin",
+        &format!("версия {}; режим: {mode}", env!("CARGO_PKG_VERSION")),
+    );
+    trace.record("config.begin", "чтение настроек сети");
+    let lan_enabled = configured_lan_enabled()?;
+    trace.record("listener.begin", "открытие порта");
+    let (std_listener, port) = bind_listener(lan_enabled)?;
+    trace.record("catalog.begin", "открытие каталога");
+    let state = initialize_state(port, lan_enabled)?;
+    trace.record("catalog.ready", "каталог открыт");
+    if headless {
+        trace.record("headless.begin", "запуск сервера без окна");
+        return run_headless(std_listener, state);
+    }
+    let api_url = format!("http://127.0.0.1:{port}");
+    trace.record("tauri.begin", "инициализация Tauri");
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_autostart::Builder::new().build())
+        .plugin(tauri_plugin_log::Builder::new().skip_logger().build())
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main(app)
+        }))
+        .invoke_handler(tauri::generate_handler![
+            choose_source,
+            choose_organization_root,
+            preview_organization,
+            list_organization_journals,
+            remove_source,
+            get_autostart,
+            set_autostart,
+            set_lan_enabled,
+            get_network_settings,
+            rotate_pairing_token
+        ])
+        .setup(move |app| {
+            trace.record("tauri.setup", "плагины инициализированы");
+            install_application_logging(app.handle());
+            app.manage(state.clone());
+            let server_state = state.clone();
+            std::thread::Builder::new()
+                .name("photoframe-http".into())
+                .spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_multi_thread()
+                        .enable_all()
+                        .build();
+                    match runtime {
+                        Ok(runtime) => {
+                            let result = runtime.block_on(async move {
+                                let listener = tokio::net::TcpListener::from_std(std_listener)?;
+                                serve(listener, server_state).await
+                            });
+                            if let Err(error) = result {
+                                eprintln!("HTTP server stopped: {error}");
+                            }
+                        }
+                        Err(error) => eprintln!("Could not start local runtime: {error}"),
+                    }
+                })?;
+            trace.record("webview.begin", "создание главного окна и WebView2");
+            let page_trace = trace.clone();
+            let mut webview_builder =
+                WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()));
+            if let Some(path) =
+                std::env::var_os("PFS_WEBVIEW_DATA_DIR").filter(|value| !value.is_empty())
+            {
+                let path = PathBuf::from(path);
+                std::fs::create_dir_all(&path)?;
+                webview_builder = webview_builder.data_directory(path);
+            }
+            webview_builder
+                .initialization_script(format!("window.__PFS_API_BASE__ = {api_url:?};"))
+                .title("PhotoFrame Sync 2.0")
+                .inner_size(1200.0, 850.0)
+                .min_inner_size(760.0, 520.0)
+                .on_page_load(move |_, payload| match payload.event() {
+                    tauri::webview::PageLoadEvent::Started => {
+                        page_trace
+                            .record("webview.page.started", "WebView сообщил о начале загрузки");
+                    }
+                    tauri::webview::PageLoadEvent::Finished => {
+                        page_trace.record(
+                            "webview.page.finished",
+                            "WebView сообщил об окончании загрузки",
+                        );
+                    }
+                })
+                .build()
+                .map_err(|error| {
+                    trace.record("webview.failed", &format!("{error:#?}"));
+                    error
+                })?;
+            trace.record("webview.created", "конструктор окна завершился без ошибки");
+            let show_item = MenuItem::with_id(app, "show", "Показать окно", true, None::<&str>)?;
+            let exit_item = MenuItem::with_id(app, "exit", "Выход", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_item, &exit_item])?;
+            TrayIconBuilder::new()
+                .icon(tray_image())
+                .menu(&menu)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "show" => show_main(app),
+                    "exit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main(tray.app_handle());
+                    }
+                })
+                .build(app)?;
+            trace.record(
+                "tauri.setup.finished",
+                "окно и значок в области уведомлений созданы",
+            );
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
+        .run(tauri::generate_context!())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::{
+        constant_time_equal, generate_pairing_token, is_loopback_peer, lan_path_is_local_only,
+    };
+    use std::net::SocketAddr;
+
+    #[test]
+    fn file_log_probe_succeeds_for_a_writable_temporary_directory() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let log_path = super::prepare_file_log(temp_dir.path(), "PhotoFrame Sync 2.0").unwrap();
+        assert!(log_path.is_file());
+        assert_eq!(log_path.metadata().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn unavailable_log_file_is_reported_as_an_open_error() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let blocked_path = temp_dir.path().join("photoframe-sync.log");
+        std::fs::create_dir(&blocked_path).unwrap();
+
+        let error = super::prepare_file_log(temp_dir.path(), "photoframe-sync").unwrap_err();
+        assert!(error.contains("open log file"));
+        assert!(error.contains(&blocked_path.display().to_string()));
+    }
+
+    #[test]
+    fn unavailable_log_directory_is_reported_without_panicking() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let blocked_dir = temp_dir.path().join("not-a-directory");
+        std::fs::write(&blocked_dir, b"not a directory").unwrap();
+
+        let error = super::prepare_file_log(&blocked_dir, "photoframe-sync").unwrap_err();
+        assert!(error.contains("create log directory"));
+        assert!(error.contains(&blocked_dir.display().to_string()));
+    }
+
+    #[test]
+    fn local_peer_allowlist_uses_socket_address_not_host_header() {
+        assert!(is_loopback_peer(SocketAddr::from(([127, 0, 0, 1], 8000))));
+        assert!(is_loopback_peer(SocketAddr::from((
+            [0, 0, 0, 0, 0, 0, 0, 1],
+            8000
+        ))));
+        assert!(!is_loopback_peer(SocketAddr::from((
+            [192, 168, 1, 22],
+            8000
+        ))));
+    }
+
+    #[test]
+    fn lan_path_filter_handles_nested_and_full_api_paths() {
+        assert!(lan_path_is_local_only("/v1/assets/photo"));
+        assert!(lan_path_is_local_only("/api/v1/assets/photo"));
+        assert!(lan_path_is_local_only("/v1/sources"));
+        assert!(lan_path_is_local_only("/api/v1/sources"));
+        assert!(lan_path_is_local_only("/v1/progress"));
+        assert!(lan_path_is_local_only("/api/v1/progress"));
+        assert!(!lan_path_is_local_only("/v1/previews/photo"));
+        assert!(!lan_path_is_local_only("/api/v1/snapshot"));
+    }
+
+    #[test]
+    fn pairing_tokens_are_random_per_session() {
+        let first = generate_pairing_token();
+        let second = generate_pairing_token();
+        assert_eq!(first.len(), 64);
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn bearer_comparison_requires_equal_bytes() {
+        assert!(constant_time_equal(
+            b"same-session-token",
+            b"same-session-token"
+        ));
+        assert!(!constant_time_equal(
+            b"same-session-token",
+            b"different-session-token"
+        ));
+        assert!(!constant_time_equal(b"short", b"shorter"));
+    }
+}

@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <meta name="theme-color" content="#111820">
+  <title>Фоторамка</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar"><div><div class="eyebrow">ФОТОРАМКА</div><h1 id="page-title">Библиотека</h1></div><button id="sync-button" class="primary">Синхронизировать</button></header>
+  <nav class="tabs" aria-label="Основная навигация"><button class="tab active" data-page="library">Библиотека</button><button class="tab" data-page="albums">Альбомы</button><button class="tab" data-page="frame">Фоторамка</button><button class="tab" data-page="settings">Настройки</button></nav>
+  <main>
+    <section id="status" class="status" role="status">Готово. Фотографии хранятся на этом iPad.</section>
+    <section id="library-page" class="page"><div class="section-head"><div><h2>Ваши фотографии</h2><p id="library-count">Сохранённых фото: 0</p></div><button id="refresh-button" class="quiet">Обновить</button></div><div id="photo-grid" class="photo-grid"></div><div class="library-pagination"><button id="library-prev" class="quiet" type="button">← Предыдущие</button><span id="library-page-label"></span><button id="library-next" class="quiet" type="button">Следующие →</button></div><div id="empty-state" class="empty"><div class="empty-icon">▧</div><h3>Библиотека готова</h3><p>Запустите синхронизацию, чтобы загрузить фотографии с сервера. Если Safari очистил хранилище, подключитесь к тому же адресу и синхронизируйте снова. Уже сохранённые фото доступны без сети только пока страница и хранилище остаются доступными; холодный офлайн-запуск не гарантируется.</p><button id="empty-recovery" class="primary" type="button">Повторить синхронизацию</button></div></section>
+    <section id="albums-page" class="page hidden">
+      <div id="albums-list-view">
+        <div class="section-head"><div><h2>Альбомы</h2><p>Просмотр, без редактирования</p></div><button id="albums-refresh" class="quiet" type="button">Обновить</button></div>
+        <p id="albums-list-status" class="muted" role="status">Загрузите список альбомов.</p>
+        <div id="albums-list" class="album-list"></div>
+      </div>
+      <div id="album-members-view" class="hidden">
+        <div class="section-head"><div><h2 id="album-members-title">Альбом</h2><p id="album-members-summary" class="muted"></p></div><div><button id="album-members-refresh" class="quiet" type="button">Обновить</button><button id="album-back" class="quiet" type="button">К альбомам</button></div></div>
+        <p id="album-members-status" class="muted" role="status"></p>
+        <div id="album-photo-grid" class="photo-grid"></div>
+      </div>
+    </section>
+    <section id="frame-page" class="page hidden"><div class="frame-wrap"><img id="frame-image" alt="Выбранная фотография"><div id="frame-placeholder" class="frame-placeholder"><span>▧</span><p>Выберите фотографию в библиотеке</p></div><button id="previous-button" class="frame-control previous" aria-label="Предыдущее фото">‹</button><button id="next-button" class="frame-control next" aria-label="Следующее фото">›</button><button id="play-toggle" class="frame-control play-toggle" type="button" aria-pressed="true">Пауза</button><div class="frame-info"><time id="frame-clock">--:--</time><span id="frame-date"></span></div></div><div id="frame-caption" class="frame-caption">Фото не выбрано</div><section id="weather-panel" class="weather-panel hidden" aria-live="polite"><strong id="weather-title">Погода</strong><span id="weather-summary"></span><small id="weather-updated"></small></section></section>
+    <section id="settings-page" class="page hidden"><div class="settings-card"><h2>Подключение к серверу</h2><p class="muted">Откройте страницу фоторамки с того же адреса, что и API-сервер; например, <code>http://192.168.1.10:8000/ipad/</code>. Используются <code>/api/v1/snapshot</code> и JPEG-preview <code>/api/v1/previews/{uid}</code>. iPad синхронизирует только проверенные preview, не оригиналы.</p><label for="server-url">Базовый адрес сервера</label><input id="server-url" type="url" placeholder="http://192.168.1.10:8000"><label for="pairing-token">Токен сопряжения (только чтение)</label><input id="pairing-token" type="password" autocomplete="off" placeholder="Вставьте токен из PhotoFrame Sync"><p id="http-warning" class="muted warning">LAN использует незашифрованный HTTP: токен и фотографии могут быть перехвачены в недоверенной сети. Используйте только свою доверенную сеть Wi‑Fi; не добавляйте токен в URL.</p><button id="save-settings" class="primary">Сохранить</button></div><div class="settings-card"><h2>Оформление</h2><label for="theme-mode">Тема</label><select id="theme-mode"><option value="auto">Автоматически (светлая 07:00–21:00)</option><option value="light">Светлая</option><option value="dark">Тёмная</option></select></div><div class="settings-card"><h2>Фоторамка</h2><label for="frame-mode">Отображение</label><select id="frame-mode"><option value="fill">Заполнение экрана</option><option value="fit">Показать целиком</option></select><label for="interval-seconds">Интервал слайд-шоу</label><select id="interval-seconds"><option value="10">10 секунд</option><option value="15">15 секунд</option><option value="30">30 секунд</option><option value="60">1 минута</option></select><label class="check-row"><input id="simple-mode" type="checkbox"> Упрощённый режим фоторамки</label></div><div class="settings-card"><h2>Погода</h2><p class="muted">Прогноз запрашивается этим iPad у Open-Meteo; сервер фотоархива не используется. Нужен доступ к интернету.</p><label for="weather-city">Город</label><input id="weather-city" type="search" placeholder="Например, Казань"><button id="weather-search" class="quiet" type="button">Найти город</button><div id="weather-results" class="weather-results" aria-live="polite"></div><p id="weather-city-selected" class="muted">Город не выбран</p><label class="check-row"><input id="weather-mock" type="checkbox"> Тестовые данные погоды (только разработка)</label><p class="muted">Тестовый режим явно помечает данные и может включаться также через ?weatherMock=1.</p><button id="weather-refresh" class="quiet" type="button">Обновить погоду</button></div><div class="settings-card"><h2>На этом iPad</h2><p id="storage-summary">Загрузка локальной библиотеки…</p><p class="muted">Фотографии и метаданные хранятся отдельно. Удаление применяется только по явной отметке сервера.</p></div><div class="settings-card"><h2>Ограничения синхронизации</h2><p class="muted">До 20 000 записей (страницы по 100). Повтор курсора останавливает синхронизацию без фиксации снимка.</p></div></section>
+  </main>
+  <footer>Личная библиотека · хранится на устройстве</footer>
+  <script src="app.js"></script>
+</body>
+</html>

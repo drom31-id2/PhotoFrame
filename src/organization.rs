@@ -1,0 +1,734 @@
+//! Safe, preview-first batch file organization. Plans contain root-relative file moves.
+//! `preview` is read-only; writes require explicit opt-in in `Options`. Each move intent
+//! is synchronously appended before rename and completion after it, allowing recovery
+//! from interruption. Journals are create-new append-only files (never replaced).
+//! Existing files are never overwritten; cross-process per-root locks, atomic no-replace
+//! hard links, and content/object fingerprints protect apply and rollback races.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashSet,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::{Component, Path, PathBuf},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Move {
+    pub from: PathBuf,
+    pub to: PathBuf,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Plan {
+    pub moves: Vec<Move>,
+}
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    /// Must be true to permit filesystem changes.
+    pub allow_writes: bool,
+    /// New append-only journal path; must not already exist.
+    pub journal: Option<PathBuf>,
+}
+#[derive(Debug)]
+pub enum Error {
+    Io(io::Error),
+    Unsafe(String),
+    Conflict(String),
+    WritesDisabled,
+    InvalidJournal(String),
+}
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "I/O error: {e}"),
+            Self::Unsafe(s) => write!(f, "unsafe path: {s}"),
+            Self::Conflict(s) => write!(f, "target conflict: {s}"),
+            Self::WritesDisabled => write!(
+                f,
+                "writes disabled; enable Options::allow_writes explicitly"
+            ),
+            Self::InvalidJournal(s) => write!(f, "invalid journal: {s}"),
+        }
+    }
+}
+impl std::error::Error for Error {}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Fingerprint {
+    size: u64,
+    sha256: String,
+    object_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "record", content = "value")]
+enum Record {
+    Header {
+        root: PathBuf,
+    },
+    Intent {
+        movement: Move,
+        fingerprint: Fingerprint,
+    },
+    Done,
+}
+
+/// Validate the proposed plan without modifying the filesystem.
+pub fn preview(root: impl AsRef<Path>, plan: &Plan) -> Result<(), Error> {
+    let root = canonical_root(root.as_ref())?;
+    let mut targets = HashSet::new();
+    for m in &plan.moves {
+        let src = checked_path(&root, &m.from, false)?;
+        let dst = checked_path(&root, &m.to, true)?;
+        let meta = fs::symlink_metadata(&src)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(Error::Unsafe(format!(
+                "source is not a regular file: {}",
+                m.from.display()
+            )));
+        }
+        if src == dst {
+            return Err(Error::Conflict(format!(
+                "source equals target: {}",
+                src.display()
+            )));
+        }
+        if !targets.insert(key(&dst)) {
+            return Err(Error::Conflict(format!(
+                "duplicate target: {}",
+                dst.display()
+            )));
+        }
+        if exists_no_follow(&dst)? {
+            return Err(Error::Conflict(format!("target exists: {}", dst.display())));
+        }
+    }
+    Ok(())
+}
+/// Apply a validated plan. Validation is repeated just before each move.
+pub fn apply(root: impl AsRef<Path>, plan: &Plan, options: &Options) -> Result<(), Error> {
+    if !options.allow_writes {
+        return Err(Error::WritesDisabled);
+    }
+    let root = canonical_root(root.as_ref())?;
+    let _root_lock = acquire_root_lock(&root)?;
+    preview(&root, plan)?;
+    let jp = options
+        .journal
+        .as_ref()
+        .ok_or_else(|| Error::InvalidJournal("journal path is required".into()))?;
+    let mut journal = OpenOptions::new()
+        .write(true)
+        .append(true)
+        .create_new(true)
+        .open(jp)?;
+    append(&mut journal, &Record::Header { root: root.clone() })?;
+    for m in &plan.moves {
+        let src = checked_path(&root, &m.from, false)?;
+        let fingerprint = file_fingerprint(&src)?;
+        append(
+            &mut journal,
+            &Record::Intent {
+                movement: m.clone(),
+                fingerprint: fingerprint.clone(),
+            },
+        )?;
+        let dst = checked_path(&root, &m.to, true)?;
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        checked_path(&root, &m.to, true)?;
+        if file_fingerprint(&src)? != fingerprint {
+            return Err(Error::Conflict(format!(
+                "source changed after preview: {}",
+                src.display()
+            )));
+        }
+        // hard_link creates the destination atomically and fails if another actor won the race;
+        // the source is removed only after both names are verified as the same file and content.
+        hard_link_no_replace(&src, &dst)?;
+        let linked = file_fingerprint(&dst)?;
+        if linked != fingerprint || !same_file_object(&src, &dst)? {
+            if same_file_object(&src, &dst).unwrap_or(false) {
+                fs::remove_file(&dst)?;
+            }
+            return Err(Error::Conflict(format!(
+                "source identity changed while moving: {}",
+                src.display()
+            )));
+        }
+        if file_fingerprint(&src)? != fingerprint || !same_file_object(&src, &dst)? {
+            return Err(Error::Conflict(format!(
+                "source identity changed before unlink: {}",
+                src.display()
+            )));
+        }
+        fs::remove_file(&src)?;
+        append(&mut journal, &Record::Done)?;
+    }
+    Ok(())
+}
+/// Recover/undo journaled moves. `expected_root` is canonicalized and must match the
+/// journal header; the journal never chooses which tree recovery is allowed to touch.
+pub fn rollback(
+    expected_root: impl AsRef<Path>,
+    journal_path: impl AsRef<Path>,
+) -> Result<(), Error> {
+    let root = canonical_root(expected_root.as_ref())?;
+    let _root_lock = acquire_root_lock(&root)?;
+    let mut data = Vec::new();
+    File::open(journal_path)?.read_to_end(&mut data)?;
+    let complete = data.ends_with(b"\n");
+    let mut records = Vec::new();
+    let mut lines = data.split(|b| *b == b'\n').collect::<Vec<_>>();
+    if !complete {
+        lines.pop();
+    }
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        records.push(
+            serde_json::from_slice::<Record>(line)
+                .map_err(|e| Error::InvalidJournal(e.to_string()))?,
+        );
+    }
+    let mut header = None;
+    let mut intents = Vec::<(Move, Fingerprint)>::new();
+    let mut pending = None;
+    for rec in records {
+        match rec {
+            Record::Header { root: r } => {
+                if header.is_some() {
+                    return Err(Error::InvalidJournal("duplicate header".into()));
+                }
+                header = Some(r)
+            }
+            Record::Intent {
+                movement,
+                fingerprint,
+            } => {
+                if pending.is_some() {
+                    return Err(Error::InvalidJournal(
+                        "intent before prior completion".into(),
+                    ));
+                }
+                pending = Some((movement, fingerprint))
+            }
+            Record::Done => {
+                let entry = pending
+                    .take()
+                    .ok_or_else(|| Error::InvalidJournal("completion without intent".into()))?;
+                intents.push(entry);
+            }
+        }
+    }
+    if header.as_deref() != Some(root.as_path()) {
+        return Err(Error::Unsafe(
+            "journal root does not match expected root".into(),
+        ));
+    }
+    // An incomplete intent is ambiguous but recoverable by inspecting both paths.
+    if let Some(entry) = pending {
+        intents.push(entry);
+    }
+    for (m, expected) in intents.iter().rev() {
+        let src = checked_path(&root, &m.from, true)?;
+        let dst = checked_path(&root, &m.to, true)?;
+        let source_exists = exists_no_follow(&src)?;
+        let dest_exists = exists_no_follow(&dst)?;
+        let source_identity = if source_exists {
+            Some(file_fingerprint(&src)?)
+        } else {
+            None
+        };
+        let destination_identity = if dest_exists {
+            Some(file_fingerprint(&dst)?)
+        } else {
+            None
+        };
+        match (source_identity, destination_identity) {
+            (Some(source), None) if &source == expected => continue,
+            (Some(source), Some(destination))
+                if &source == expected
+                    && &destination == expected
+                    && same_file_object(&src, &dst)? =>
+            {
+                // Incomplete hard-link intent: both names still reference the original file.
+                fs::remove_file(&dst)?;
+            }
+            (None, Some(destination)) if &destination == expected => {
+                if let Some(parent) = src.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                checked_path(&root, &m.from, true)?;
+                hard_link_no_replace(&dst, &src).map_err(|error| match error {
+                    Error::Conflict(_) => {
+                        Error::Conflict(format!("rollback source appeared: {}", src.display()))
+                    }
+                    other => other,
+                })?;
+                if file_fingerprint(&src)? != *expected || !same_file_object(&src, &dst)? {
+                    return Err(Error::Conflict(format!(
+                        "restored file identity mismatch: {}",
+                        src.display()
+                    )));
+                }
+                fs::remove_file(&dst)?;
+            }
+            (Some(_), Some(_)) => {
+                return Err(Error::Conflict(format!(
+                    "rollback content/object identity mismatch: {}",
+                    dst.display()
+                )));
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(Error::Conflict(format!(
+                    "rollback content identity differs from journal: {}",
+                    if source_exists {
+                        src.display()
+                    } else {
+                        dst.display()
+                    }
+                )));
+            }
+            (None, None) => {
+                return Err(Error::InvalidJournal(format!(
+                    "neither move path exists: {}",
+                    m.to.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+fn append(f: &mut File, r: &Record) -> Result<(), Error> {
+    serde_json::to_writer(&mut *f, r).map_err(|e| Error::InvalidJournal(e.to_string()))?;
+    f.write_all(b"\n")?;
+    f.sync_all()?;
+    Ok(())
+}
+fn acquire_root_lock(root: &Path) -> Result<File, Error> {
+    let mut root_key = root.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        root_key = root_key.to_lowercase();
+    }
+    let digest = Sha256::digest(root_key.as_bytes());
+    let lock_path = std::env::temp_dir().join(format!("photoframe-org-{digest:x}.lock"));
+    let lock = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(lock_path)?;
+    lock.try_lock()
+        .map_err(|error| Error::Conflict(format!("source root is busy: {error}")))?;
+    Ok(lock)
+}
+fn file_fingerprint(path: &Path) -> Result<Fingerprint, Error> {
+    let path_before = fs::symlink_metadata(path)?;
+    if is_reparse(&path_before) || !path_before.is_file() {
+        return Err(Error::Unsafe(format!(
+            "not a regular file: {}",
+            path.display()
+        )));
+    }
+    let mut file = File::open(path)?;
+    let before = file.metadata()?;
+    let object_id = file_object_id_from_handle(&file, &before)?;
+    if file_object_id(path)? != object_id {
+        return Err(Error::Conflict(format!(
+            "file changed while opening: {}",
+            path.display()
+        )));
+    }
+    let mut hasher = Sha256::new();
+    let mut size = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        size += read as u64;
+    }
+    let after = file.metadata()?;
+    let path_after = fs::symlink_metadata(path)?;
+    if before.len() != after.len()
+        || size != after.len()
+        || before.modified().ok() != after.modified().ok()
+        || file_object_id_from_handle(&file, &after)? != object_id
+        || file_object_id(path)? != object_id
+        || is_reparse(&path_after)
+    {
+        return Err(Error::Conflict(format!(
+            "file changed while hashing: {}",
+            path.display()
+        )));
+    }
+    Ok(Fingerprint {
+        size,
+        sha256: format!("{:x}", hasher.finalize()),
+        object_id,
+    })
+}
+fn file_object_id(path: &Path) -> Result<String, Error> {
+    let file = File::open(path)?;
+    let metadata = file.metadata()?;
+    file_object_id_from_handle(&file, &metadata)
+}
+fn file_object_id_from_handle(file: &File, metadata: &fs::Metadata) -> Result<String, Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = file;
+        return Ok(format!("unix:{}:{}", metadata.dev(), metadata.ino()));
+    }
+    #[cfg(windows)]
+    {
+        use std::{ffi::c_void, os::windows::io::AsRawHandle};
+        #[allow(dead_code)]
+        #[repr(C)]
+        struct FileTime {
+            low: u32,
+            high: u32,
+        }
+        #[allow(dead_code)]
+        #[repr(C)]
+        struct ByHandleFileInformation {
+            attributes: u32,
+            creation_time: FileTime,
+            last_access_time: FileTime,
+            last_write_time: FileTime,
+            volume_serial_number: u32,
+            file_size_high: u32,
+            file_size_low: u32,
+            number_of_links: u32,
+            file_index_high: u32,
+            file_index_low: u32,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetFileInformationByHandle(
+                handle: *mut c_void,
+                info: *mut ByHandleFileInformation,
+            ) -> i32;
+        }
+        let _ = metadata;
+        let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::uninit();
+        let succeeded =
+            unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) };
+        if succeeded == 0 {
+            return Err(Error::Io(io::Error::last_os_error()));
+        }
+        let info = unsafe { info.assume_init() };
+        let index = ((info.file_index_high as u64) << 32) | info.file_index_low as u64;
+        return Ok(format!("windows:{}:{index}", info.volume_serial_number));
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, metadata);
+        Err(Error::Unsafe(
+            "stable file identity is unsupported on this platform".into(),
+        ))
+    }
+}
+fn hard_link_no_replace(source: &Path, destination: &Path) -> Result<(), Error> {
+    fs::hard_link(source, destination).map_err(|error| {
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            Error::Conflict(format!(
+                "destination appeared during operation: {}",
+                destination.display()
+            ))
+        } else {
+            Error::Io(error)
+        }
+    })
+}
+fn same_file_object(left: &Path, right: &Path) -> Result<bool, Error> {
+    Ok(file_object_id(left)? == file_object_id(right)?)
+}
+fn canonical_root(p: &Path) -> Result<PathBuf, Error> {
+    let original = fs::symlink_metadata(p)?;
+    if is_reparse(&original) {
+        return Err(Error::Unsafe("root is a symlink/reparse point".into()));
+    }
+    let c = fs::canonicalize(p)?;
+    let m = fs::symlink_metadata(&c)?;
+    if is_reparse(&m) {
+        return Err(Error::Unsafe("root is a symlink/reparse point".into()));
+    }
+    Ok(c)
+}
+fn is_reparse(m: &fs::Metadata) -> bool {
+    m.file_type().is_symlink() || cfg!(windows) && windows_reparse(m)
+}
+#[cfg(windows)]
+fn windows_reparse(m: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+#[cfg(not(windows))]
+fn windows_reparse(_: &fs::Metadata) -> bool {
+    false
+}
+fn exists_no_follow(p: &Path) -> Result<bool, Error> {
+    match fs::symlink_metadata(p) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(Error::Io(e)),
+    }
+}
+fn key(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    if cfg!(windows) {
+        s.to_lowercase()
+    } else {
+        s.into_owned()
+    }
+}
+fn checked_path(root: &Path, rel: &Path, allow_missing: bool) -> Result<PathBuf, Error> {
+    if rel.as_os_str().is_empty()
+        || rel.is_absolute()
+        || rel.components().any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return Err(Error::Unsafe(format!(
+            "path must contain only normal relative components: {}",
+            rel.display()
+        )));
+    }
+    let comps: Vec<_> = rel.components().collect();
+    let mut cur = root.to_path_buf();
+    for (i, c) in comps.iter().enumerate() {
+        cur.push(c.as_os_str());
+        match fs::symlink_metadata(&cur) {
+            Ok(m) => {
+                if is_reparse(&m) {
+                    return Err(Error::Unsafe(format!(
+                        "symlink/reparse point: {}",
+                        cur.display()
+                    )));
+                }
+                if i + 1 < comps.len() && !m.is_dir() {
+                    return Err(Error::Unsafe(format!(
+                        "non-directory parent: {}",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound && allow_missing => {}
+            Err(e) => return Err(Error::Io(e)),
+        }
+    }
+    if !cur.starts_with(root) {
+        return Err(Error::Unsafe(format!("escaped root: {}", cur.display())));
+    }
+    Ok(cur)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+    fn put(p: &Path, s: &str) {
+        fs::write(p, s).unwrap()
+    }
+    #[test]
+    fn preview_apply_rollback() {
+        let d = tempdir().unwrap();
+        let r = d.path();
+        put(&r.join("a"), "a");
+        let p = Plan {
+            moves: vec![Move {
+                from: "a".into(),
+                to: "Photos/a".into(),
+            }],
+        };
+        preview(r, &p).unwrap();
+        let j = r.join("journal");
+        assert!(matches!(
+            apply(
+                r,
+                &p,
+                &Options {
+                    allow_writes: false,
+                    journal: Some(j.clone())
+                }
+            ),
+            Err(Error::WritesDisabled)
+        ));
+        apply(
+            r,
+            &p,
+            &Options {
+                allow_writes: true,
+                journal: Some(j.clone()),
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(r.join("Photos/a")).unwrap(), "a");
+        rollback(r, &j).unwrap();
+        assert_eq!(fs::read_to_string(r.join("a")).unwrap(), "a");
+    }
+    #[test]
+    fn atomic_destination_creation_never_replaces_racing_file() {
+        let d = tempdir().unwrap();
+        let source = d.path().join("source");
+        let destination = d.path().join("destination");
+        put(&source, "planned-source");
+        put(&destination, "racing-file");
+        assert!(matches!(
+            hard_link_no_replace(&source, &destination),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(fs::read_to_string(source).unwrap(), "planned-source");
+        assert_eq!(fs::read_to_string(destination).unwrap(), "racing-file");
+    }
+
+    #[test]
+    fn rollback_refuses_content_replaced_after_apply() {
+        let d = tempdir().unwrap();
+        let root = d.path();
+        put(&root.join("a"), "original-content");
+        let journal = root.join("journal.jsonl");
+        let plan = Plan {
+            moves: vec![Move {
+                from: "a".into(),
+                to: "Photos/a".into(),
+            }],
+        };
+        apply(
+            root,
+            &plan,
+            &Options {
+                allow_writes: true,
+                journal: Some(journal.clone()),
+            },
+        )
+        .unwrap();
+        put(&root.join("Photos/a"), "replacement-content");
+        assert!(matches!(rollback(root, &journal), Err(Error::Conflict(_))));
+        assert_eq!(
+            fs::read_to_string(root.join("Photos/a")).unwrap(),
+            "replacement-content"
+        );
+        assert!(!root.join("a").exists());
+    }
+
+    #[test]
+    fn rollback_recovers_interrupted_hard_link_intent() {
+        let d = tempdir().unwrap();
+        let root = d.path();
+        let source = root.join("a");
+        let destination = root.join("Photos/a");
+        fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        put(&source, "original-content");
+        let movement = Move {
+            from: "a".into(),
+            to: "Photos/a".into(),
+        };
+        let identity = file_fingerprint(&source).unwrap();
+        let journal_path = root.join("journal.jsonl");
+        let mut journal = OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .open(&journal_path)
+            .unwrap();
+        append(
+            &mut journal,
+            &Record::Header {
+                root: root.canonicalize().unwrap(),
+            },
+        )
+        .unwrap();
+        append(
+            &mut journal,
+            &Record::Intent {
+                movement,
+                fingerprint: identity,
+            },
+        )
+        .unwrap();
+        fs::hard_link(&source, &destination).unwrap();
+        drop(journal);
+        rollback(root, &journal_path).unwrap();
+        assert!(source.exists());
+        assert!(!destination.exists());
+        assert_eq!(fs::read_to_string(source).unwrap(), "original-content");
+    }
+
+    #[test]
+    fn traversal_conflict_and_wrong_root() {
+        let d = tempdir().unwrap();
+        put(&d.path().join("a"), "a");
+        put(&d.path().join("b"), "b");
+        assert!(matches!(
+            preview(
+                d.path(),
+                &Plan {
+                    moves: vec![Move {
+                        from: "a".into(),
+                        to: "../b".into()
+                    }]
+                }
+            ),
+            Err(Error::Unsafe(_))
+        ));
+        assert!(matches!(
+            preview(
+                d.path(),
+                &Plan {
+                    moves: vec![Move {
+                        from: "a".into(),
+                        to: "b".into()
+                    }]
+                }
+            ),
+            Err(Error::Conflict(_))
+        ));
+        let j = d.path().join("j");
+        apply(
+            d.path(),
+            &Plan {
+                moves: vec![Move {
+                    from: "a".into(),
+                    to: "c".into(),
+                }],
+            },
+            &Options {
+                allow_writes: true,
+                journal: Some(j.clone()),
+            },
+        )
+        .unwrap();
+        let other = tempdir().unwrap();
+        assert!(matches!(rollback(other.path(), j), Err(Error::Unsafe(_))));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink() {
+        use std::os::unix::fs::symlink;
+        let d = tempdir().unwrap();
+        put(&d.path().join("real"), "x");
+        symlink(d.path().join("real"), d.path().join("link")).unwrap();
+        assert!(matches!(
+            preview(
+                d.path(),
+                &Plan {
+                    moves: vec![Move {
+                        from: "link".into(),
+                        to: "out".into()
+                    }]
+                }
+            ),
+            Err(Error::Unsafe(_))
+        ));
+    }
+}
