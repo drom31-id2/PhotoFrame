@@ -60,38 +60,79 @@ if ((window.__TAURI__ && /^http:\/\/127\.0\.0\.1:\d+$/.test(window.__PFS_API_BAS
     if(!pfDeskQueue.has(scope))pfDeskQueue.set(scope,new Map());
     pfDeskQueue.get(scope).set(uid,id);return {uid,id,scope,added,saved:pfDeskSave()};
   };
-  window.pfDeskPhysicalMove=async(scope,uid)=>{
+  let pfPhysicalFolders=[];
+  window.pfDeskPhysicalFolders=()=>pfPhysicalFolders.slice();
+  async function pfRefreshPhysicalFolders(){
+    if(!pfPhysicalEnabled)return;
+    try{const folders=await invoke('catalog_desk_folders');if(!Array.isArray(folders))throw Error('Некорректный список папок');pfPhysicalFolders=folders.filter(x=>typeof x==='string');}
+    catch(e){pfPhysicalFolders=[];setError('Папки недоступны: '+(e.message||e));}
+    window.dispatchEvent(new Event('pf-physical-folders'));
+  }
+  window.pfDeskCreatePhysicalFolder=async()=>{
+    const parent=window.prompt('Введите путь существующей родительской папки (пусто — корень):','');
+    if(parent===null)return false;
+    const label=window.prompt('Название новой папки:','Новая папка');
+    if(label===null||!label.trim())return false;
+    if(/[\\/]/.test(label))throw Error('Введите имя одной папки, без разделителей.');
+    const relative=[parent.trim(),label.trim()].filter(Boolean).join('/');
+    await invoke('catalog_desk_create_folder',{relative});await pfRefreshPhysicalFolders();return true;
+  };
+  window.pfDeskPhysicalMove=async(scope,uids,folder)=>{
     if(!pfPhysicalEnabled||state.loading||!state.albumReady)throw Error('Дождитесь загрузки тестового каталога.');
-    const p=pfPhotoIndex.get(String(uid));if(!p)throw Error('Фотография не найдена.');
-    const from=pfPhysicalPath(p), sourceId=String(p.source_id||'default');
-    const dialog=document.createElement('dialog');dialog.className='pf-physical-dialog';
-    dialog.innerHTML='<form><h2>Переместить файл</h2><p>Тестовый режим · только синтетические снимки</p><label>Исходный путь<code data-from></code></label><label>Новый путь<input data-to required maxlength="512" autocomplete="off"></label><p data-feedback role="status"></p><div class="pf-physical-buttons"><button type="button" data-cancel>Отмена</button><button type="submit">Проверить</button></div></form>';
-    document.body.append(dialog);const form=dialog.querySelector('form'),input=dialog.querySelector('[data-to]'),submit=form.querySelector('[type=submit]'),feedback=form.querySelector('[data-feedback]'),cancel=form.querySelector('[data-cancel]');
-    form.querySelector('[data-from]').textContent=from;input.value='Разобранные/'+name(p);
+    const photos=uids.map(uid=>pfPhotoIndex.get(String(uid)));
+    if(!photos.length||photos.some(p=>!p))throw Error('Фотография не найдена.');
+    const dialog=document.createElement('dialog');dialog.className='pf-physical-dialog pf-batch-dialog';
+    dialog.innerHTML='<form><h2>Переместить файлы</h2><p>Тестовый режим · только синтетические снимки</p><label>Шаблон имени <input data-pattern placeholder="{name}" value="{name}" autocomplete="off"></label><small>{name} — исходное имя без расширения, {n} — номер 001, {date} — дата только из EXIF или ручная</small><button type="button" data-template>Применить шаблон</button><div data-rows class="pf-batch-rows"></div><p data-feedback role="status"></p><div class="pf-physical-buttons"><button type="button" data-cancel>Отмена</button><button type="submit">Проверить</button></div></form>';
+    document.body.append(dialog);
+    const form=dialog.querySelector('form'),submit=form.querySelector('[type=submit]'),feedback=form.querySelector('[data-feedback]'),cancel=form.querySelector('[data-cancel]'),pattern=form.querySelector('[data-pattern]'),template=form.querySelector('[data-template]');
     let result=null,checked=null,working=false;
-    const close=()=>{if(!working)dialog.close();};
-    cancel.onclick=close;dialog.addEventListener('cancel',e=>{if(working)e.preventDefault();});
-    input.oninput=()=>{checked=null;submit.textContent='Проверить';feedback.textContent='';};
+    const invalidate=()=>{checked=null;submit.textContent='Проверить';feedback.textContent='';};
+    const inputs=photos.map(p=>{
+      const row=document.createElement('div');row.className='pf-batch-row';
+      const original=document.createElement('code');original.textContent=pfPhysicalPath(p);
+      const input=document.createElement('input');input.required=true;input.maxLength=512;input.setAttribute('aria-label','Новый путь для '+name(p));input.autocomplete='off';input.value=[folder,name(p)].filter(Boolean).join('/');
+      input.oninput=invalidate;row.append(original,input);form.querySelector('[data-rows]').append(row);return input;
+    });
+    pattern.oninput=invalidate;
+    template.onclick=()=>{
+      const proposed=[];
+      try{for(let i=0;i<photos.length;i++){
+        const p=photos[i],original=name(p),dot=original.lastIndexOf('.'),stem=dot>0?original.slice(0,dot):original,ext=dot>0?original.slice(dot):'';
+        const date=['exif','manual'].includes(p.capture_date_source)?String(p.capture_date||'').slice(0,10):'';
+        if(pattern.value.includes('{date}')&&!/^\d{4}-\d{2}-\d{2}$/.test(date))throw Error('У снимка '+original+' нет подтверждённой даты.');
+        const replacement=pattern.value.replace(/\{(name|n|date)\}/g,(_,key)=>({name:stem,n:String(i+1).padStart(3,'0'),date})[key]);
+        if(!replacement.trim()||/[{}\\/]/.test(replacement))throw Error('Некорректный шаблон имени.');
+        proposed.push([folder,replacement+ext].filter(Boolean).join('/'));
+      }}catch(e){feedback.textContent=e.message;return;}
+      inputs.forEach((input,i)=>input.value=proposed[i]);invalidate();
+    };
+    cancel.onclick=()=>{if(!working)dialog.close();};dialog.addEventListener('cancel',e=>{if(working)e.preventDefault();});
     form.onsubmit=async e=>{
-      e.preventDefault();if(working)return;working=true;submit.disabled=cancel.disabled=input.disabled=true;
-      const request={sourceId,uid:String(uid),from,to:input.value.trim().replace(/\\/g,'/')};
+      e.preventDefault();if(working)return;
+      working=true;for(const el of [...inputs,pattern,template,submit,cancel])el.disabled=true;
+      const requests=photos.map((p,i)=>({sourceId:String(p.source_id||'default'),uid:String(p.photo_uid),from:pfPhysicalPath(p),to:inputs[i].value.trim().replace(/\\/g,'/')}));
+      const signature=JSON.stringify(requests);
       try{
-        if(!checked||checked.to!==request.to){
-          const revision=await invoke('catalog_desk_preview',{request});
-          checked={to:request.to,revision};feedback.textContent='Путь проверен. Файл будет перемещён, не скопирован. Альбомы и избранное сохранятся.';submit.textContent='Переместить';
+        if(!checked||checked.signature!==signature){
+          const revision=await invoke('catalog_desk_preview',{requests});
+          checked={signature,revision};feedback.textContent='Проверено: '+requests.length+' · файлы будут перемещены, не скопированы. При сбое группа остановится; завершённые операции сохранятся в журнале.';submit.textContent='Переместить';
         }else{
-          const id=await invoke('catalog_desk_move',{request,revision:checked.revision,confirmed:true});
+          const outcome=await invoke('catalog_desk_move',{requests,revision:checked.revision,confirmed:true});
+          if(!outcome||!Array.isArray(outcome.completed))throw Error('Не удалось прочитать результат. Обновите каталог.');
           if(!pfPhysicalSorted.has(scope))pfPhysicalSorted.set(scope,new Map());
-          pfPhysicalSorted.get(scope).set(String(uid),request.to);
-          result={physical:true,uid:String(uid),scope,id,from,to:request.to};
-          dialog.close();
+          const items=outcome.completed.map(item=>({...item,physical:true,scope}));
+          for(const item of items)pfPhysicalSorted.get(scope).set(item.uid,item.to);
+          result={items,error:outcome.error};dialog.close();
         }
       }catch(e){feedback.textContent=String(e.message||e);checked=null;submit.textContent='Проверить';}
-      finally{working=false;submit.disabled=cancel.disabled=input.disabled=false;}
+      finally{working=false;for(const el of [...inputs,pattern,template,submit,cancel])el.disabled=false;}
     };
     const closed=new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));
-    dialog.showModal();input.focus();await closed;dialog.remove();
-    if(result){result.refreshOk=await loadPhotos();if(result.refreshOk&&pfPhysicalPath(pfPhotoIndex.get(result.uid))!==result.to){result.refreshOk=false;setError('Перемещение подтверждено, но путь в каталоге не совпал. Требуется проверка.');}}
+    dialog.showModal();inputs[0].focus();await closed;dialog.remove();
+    if(result){const refreshed=await loadPhotos();for(const item of result.items)item.refreshOk=refreshed&&pfPhysicalPath(pfPhotoIndex.get(item.uid))===item.to;
+      if(result.error)setError(result.error);
+      else if(result.items.some(item=>!item.refreshOk))setError('Перемещение подтверждено, но каталог требует проверки.');
+    }
     return result;
   };
   window.pfDeskUndo=async(item)=>{
@@ -399,7 +440,7 @@ if ((window.__TAURI__ && /^http:\/\/127\.0\.0\.1:\d+$/.test(window.__PFS_API_BAS
       if(!page||!Array.isArray(page.items)||typeof page.library_id!=='string'||typeof page.generation!=='string'||!Number.isSafeInteger(page.revision))throw new Error('Некорректный ответ каталога');const current={library_id:page.library_id,generation:page.generation,revision:page.revision};if(identity&&JSON.stringify(identity)!==JSON.stringify(current))throw Error('Каталог изменился при чтении. Обновите медиатеку.');identity=current;items.push(...page.items);if(items.length>50000)throw new Error('Каталог превышает безопасный лимит');
       if(page.complete===true||(page.complete!==false&&(page.next_cursor===null||page.next_cursor===undefined||page.next_cursor===''))){complete=true;break;}if(typeof page.next_cursor!=='string'||!page.next_cursor||cursors.has(page.next_cursor))throw new Error('Некорректный курсор каталога');cursors.add(page.next_cursor);cursor=page.next_cursor;
     }if(!complete)throw new Error('Чтение каталога не завершено');if(id!==state.requestId)return;state.photos=items.filter(p=>p.deleted!==true);pfPhotoIndex=new Map(state.photos.map(p=>[String(p.photo_uid),p]));buildFolders();render();await Promise.all([loadAuxiliary(),loadAlbums()]);if(id!==state.requestId)return;
-      $('#device-status').textContent=state.photos.length?'Подключено':'Архив пуст';$('#connection-dot').classList.add('connected');restorePreferences();setLoading(false);$('#progress-bar').style.width='100%';render();if(state.errors[state.view])setError(state.errors[state.view]);return true;
+      $('#device-status').textContent=state.photos.length?'Подключено':'Архив пуст';$('#connection-dot').classList.add('connected');restorePreferences();setLoading(false);$('#progress-bar').style.width='100%';render();if(state.errors[state.view])setError(state.errors[state.view]);await pfRefreshPhysicalFolders();return true;
     }catch(e){if(id!==state.requestId)return false;setLoading(false);render();setError(`Не удалось загрузить фотографии: ${e.message||e}`);$('#device-status').textContent='Ошибка подключения';$('#connection-dot').classList.remove('connected');return false;}
   }
   const titles={all:'Все фотографии',favorites:'Избранное',timeline:'Хронология',folders:'Папки',exact:'Точные дубликаты',perceptual:'Похожие кадры',memories:'В этот день',virtual:'Умные альбомы',organization:'Организация файлов'};
@@ -891,7 +932,7 @@ document.querySelectorAll('.sidebar .nav-item,.sidebar [data-sheet]').forEach(b=
 ;
 document.addEventListener('click',function(e){var t=e.target.closest('.nav-toggle');if(t&&innerWidth>900){var shell=document.querySelector('.app-shell');var hidden=shell.classList.toggle('sidebar-hidden');t.setAttribute('aria-expanded',String(!hidden));t.setAttribute('aria-label',hidden?'Показать разделы':'Скрыть разделы');}});document.addEventListener('keydown',function(e){if((e.ctrlKey||e.metaKey)&&e.key===','){e.preventDefault();var b=document.querySelector('[data-sheet="settings-disclosure"]');if(b)b.click();}});
 ;
-(()=>{const nav=document.querySelector('.primary-nav'),grid=document.querySelector('#photo-grid'),wrap=document.querySelector('.content-wrap');const albumPanel=document.querySelector('.album-panel');const albumButton=document.createElement('button');albumButton.className='nav-item';albumButton.innerHTML='<span>Альбомы</span>'; nav.insertBefore(albumButton,nav.children[2]);const switcher=document.createElement('div');switcher.className='v18-switch';switcher.innerHTML='<button type="button" aria-pressed="true">Классика</button><button type="button" aria-pressed="false">Фотостол</button>';document.querySelector('#toolbar').append(switcher);const archive=document.createElement('section');archive.className='v18-albums';archive.hidden=true;wrap.insertBefore(archive,grid);const tray=document.createElement('aside');tray.className='desk-tray';tray.hidden=true;grid.after(tray);let selected=new Set(),anchor=null,undo=[],busy=false;const colorsDesk=['#79638f','#536c9e','#527c6d','#996780','#96794f'];function deskIconButton(label,paths){const button=document.createElement('button');button.type='button';button.className='pf-desk-icon';button.title=label;button.setAttribute('aria-label',label);button.innerHTML='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">'+paths+'</svg>';return button}function trayRender(){tray.replaceChildren();const head=document.createElement('div');head.className='desk-head';const title=document.createElement('strong');title.textContent=window.pfDeskPhysicalEnabled?'Альбомы и папки':'Папки';const create=deskIconButton('Создать альбом','<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 11v6m-3-3h6"/>');create.onclick=()=>albumPanel.querySelector('[data-sheet="new-album"]').click();const arrange=deskIconButton('Разложить фотографии','<rect x="3" y="3" width="7" height="7" rx="1.3"/><rect x="14" y="3" width="7" height="7" rx="1.3"/><rect x="3" y="14" width="7" height="7" rx="1.3"/><rect x="14" y="14" width="7" height="7" rx="1.3"/>');arrange.onclick=()=>{for(const c of grid.querySelectorAll('.photo-card'))positions.delete(c.dataset.deskKey);deskHeights.delete(grid.dataset.pfDeskRenderedKey||grid.dataset.deskScope);persist();layout()};const back=deskIconButton('Отменить последнее действие','<path d="m9 4-6 6 6 6M3 10h11a6 6 0 0 1 6 6v3"/>');back.disabled=!undo.length||busy;back.onclick=async()=>{if(busy||!undo.length)return;busy=true;const group=undo.pop(),failed=[];let restored=0;try{for(const item of group){try{if(await window.pfDeskUndo(item))restored++;}catch(e){failed.push(item);}}if(failed.length)undo.push(failed);status.textContent=failed.length?'Возвращено: '+restored+' · не удалось отменить: '+failed.length:group.some(item=>item.physical&&!item.refreshOk)?'Файловая отмена выполнена, обновите каталог.':'Возвращено на стол: '+restored;}finally{busy=false;window.pfDeskRefresh();trayRender()}};const reset=deskIconButton('Показать разобранные (сохраняет альбомы)','<path d="M3 12a9 9 0 0 1 15.4-6.4L21 8m0-5v5h-5M21 12a9 9 0 0 1-15.4 6.4L3 16m0 5v-5h5"/>');reset.disabled=busy||!window.pfDeskHasSorted();reset.onclick=()=>{if(busy)return;const scope=grid.dataset.deskScope;if(!window.confirm('Показать разобранные фотографии на этом столе? Альбомы и физические пути не изменятся.'))return;const saved=window.pfDeskReset();undo=undo.map(group=>group.filter(item=>item.physical||item.scope!==scope)).filter(group=>group.length);status.textContent=saved?'Фотографии показаны. Альбомы и пути не изменены.':'Фотографии показаны, но настройки не сохранены.';trayRender()};const actions=document.createElement('div');actions.className='pf-desk-actions';actions.setAttribute('role','group');actions.setAttribute('aria-label','Действия фотостола');actions.append(create,arrange,back,reset);head.append(title,actions);tray.append(head);for(const [i,entry] of [...albumPanel.querySelectorAll('[data-open-album]')].entries()){const f=document.createElement('button');f.className='desk-folder';f.dataset.dropAlbum=entry.dataset.openAlbum;f.style.setProperty('--fc',colorsDesk[i%colorsDesk.length]);f.style.setProperty('--tilt',((i*5)%9-4)+'deg');const label=document.createElement('strong');label.textContent=entry.querySelector('.album-title')?.textContent||entry.textContent;const count=document.createElement('small');count.textContent=(entry.querySelector('.album-count')?.textContent||'0')+' фото';f.append(label,count);f.onclick=()=>entry.click();tray.append(f)}if(window.pfDeskPhysicalEnabled){const physical=document.createElement('button');physical.type='button';physical.className='desk-folder pf-physical-target';physical.dataset.dropPhysical='1';physical.style.setProperty('--fc','#456e68');const label=document.createElement('strong');label.textContent='Разобранные';const sub=document.createElement('small');sub.textContent='Физическая папка · тест';physical.append(label,sub);physical.disabled=busy;physical.onclick=()=>{const visible=[...grid.querySelectorAll('.photo-card')].filter(c=>selected.has(c.dataset.photoUid));if(visible.length===1)drop(physical,visible[0],null);else status.textContent='Перетащите один снимок или выберите его с Ctrl.';};tray.append(physical)}tray.append(status)}const status=document.createElement('p');status.className='desk-status';status.setAttribute('role','status');status.textContent=window.pfDeskPhysicalEnabled?'Перетащите фото в альбом или один снимок в физическую папку':'Перетащите фото в альбом · Ctrl / Shift для выбора';new MutationObserver(()=>{if(albums)renderArchive();else if(!tray.hidden)trayRender()}).observe(document.querySelector('#album-list'),{childList:true,subtree:true});function mark(){for(const c of grid.querySelectorAll('.photo-card'))c.classList.toggle('desk-selected',selected.has(c.dataset.photoUid))}async function drop(f,c,ghost){
+(()=>{const nav=document.querySelector('.primary-nav'),grid=document.querySelector('#photo-grid'),wrap=document.querySelector('.content-wrap');const albumPanel=document.querySelector('.album-panel');const albumButton=document.createElement('button');albumButton.className='nav-item';albumButton.innerHTML='<span>Альбомы</span>'; nav.insertBefore(albumButton,nav.children[2]);const switcher=document.createElement('div');switcher.className='v18-switch';switcher.innerHTML='<button type="button" aria-pressed="true">Классика</button><button type="button" aria-pressed="false">Фотостол</button>';document.querySelector('#toolbar').append(switcher);const archive=document.createElement('section');archive.className='v18-albums';archive.hidden=true;wrap.insertBefore(archive,grid);const tray=document.createElement('aside');tray.className='desk-tray';tray.hidden=true;grid.after(tray);let selected=new Set(),anchor=null,undo=[],busy=false,physicalMode=!!window.pfDeskPhysicalEnabled;const colorsDesk=['#79638f','#536c9e','#527c6d','#996780','#96794f'];function deskIconButton(label,paths){const button=document.createElement('button');button.type='button';button.className='pf-desk-icon';button.title=label;button.setAttribute('aria-label',label);button.innerHTML='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">'+paths+'</svg>';return button}function trayRender(){tray.replaceChildren();const head=document.createElement('div');head.className='desk-head';const title=document.createElement('strong');title.textContent=physicalMode?'Папки':'Альбомы';const create=deskIconButton('Создать альбом','<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 11v6m-3-3h6"/>');create.title=physicalMode?'Создать физическую папку':'Создать альбом';create.setAttribute('aria-label',create.title);create.disabled=busy;create.onclick=async()=>{if(busy)return;if(!physicalMode){albumPanel.querySelector('[data-sheet="new-album"]').click();return;}busy=true;try{if(await window.pfDeskCreatePhysicalFolder())status.textContent='Папка создана.';}catch(e){status.textContent='Ошибка: '+(e.message||e);}finally{busy=false;trayRender();}};const arrange=deskIconButton('Разложить фотографии','<rect x="3" y="3" width="7" height="7" rx="1.3"/><rect x="14" y="3" width="7" height="7" rx="1.3"/><rect x="3" y="14" width="7" height="7" rx="1.3"/><rect x="14" y="14" width="7" height="7" rx="1.3"/>');arrange.onclick=()=>{for(const c of grid.querySelectorAll('.photo-card'))positions.delete(c.dataset.deskKey);deskHeights.delete(grid.dataset.pfDeskRenderedKey||grid.dataset.deskScope);persist();layout()};const back=deskIconButton('Отменить последнее действие','<path d="m9 4-6 6 6 6M3 10h11a6 6 0 0 1 6 6v3"/>');back.disabled=!undo.length||busy;back.onclick=async()=>{if(busy||!undo.length)return;busy=true;const group=undo.pop(),failed=[];let restored=0;try{for(let i=0;i<group.length;i++){const item=group[i];try{if(await window.pfDeskUndo(item))restored++;}catch(e){failed.push(...group.slice(i));break;}}if(failed.length)undo.push(failed);status.textContent=failed.length?'Возвращено: '+restored+' · не удалось отменить: '+failed.length:group.some(item=>item.physical&&!item.refreshOk)?'Файловая отмена выполнена, обновите каталог.':'Возвращено на стол: '+restored;}finally{busy=false;window.pfDeskRefresh();trayRender()}};const reset=deskIconButton('Показать разобранные (сохраняет альбомы)','<path d="M3 12a9 9 0 0 1 15.4-6.4L21 8m0-5v5h-5M21 12a9 9 0 0 1-15.4 6.4L3 16m0 5v-5h5"/>');reset.disabled=busy||!window.pfDeskHasSorted();reset.onclick=()=>{if(busy)return;const scope=grid.dataset.deskScope;if(!window.confirm('Показать разобранные фотографии на этом столе? Альбомы и физические пути не изменятся.'))return;const saved=window.pfDeskReset();undo=undo.map(group=>group.filter(item=>item.physical||item.scope!==scope)).filter(group=>group.length);status.textContent=saved?'Фотографии показаны. Альбомы и пути не изменены.':'Фотографии показаны, но настройки не сохранены.';trayRender()};const actions=document.createElement('div');actions.className='pf-desk-actions';actions.setAttribute('role','group');actions.setAttribute('aria-label','Действия фотостола');actions.append(create,arrange,back,reset);head.append(title,actions);tray.append(head);if(window.pfDeskPhysicalEnabled){const modes=document.createElement('div');modes.className='pf-desk-modes';for(const mode of [true,false]){const button=document.createElement('button');button.type='button';button.textContent=mode?'Папки на диске':'Альбомы';button.setAttribute('aria-pressed',String(physicalMode===mode));button.disabled=busy;button.onclick=()=>{physicalMode=mode;trayRender();};modes.append(button)}tray.append(modes)}if(!physicalMode)for(const [i,entry] of [...albumPanel.querySelectorAll('[data-open-album]')].entries()){const f=document.createElement('button');f.className='desk-folder';f.dataset.dropAlbum=entry.dataset.openAlbum;f.style.setProperty('--fc',colorsDesk[i%colorsDesk.length]);f.style.setProperty('--tilt',((i*5)%9-4)+'deg');const label=document.createElement('strong');label.textContent=entry.querySelector('.album-title')?.textContent||entry.textContent;const count=document.createElement('small');count.textContent=(entry.querySelector('.album-count')?.textContent||'0')+' фото';f.append(label,count);f.onclick=()=>entry.click();tray.append(f)}if(physicalMode){for(const folder of window.pfDeskPhysicalFolders()){const physical=document.createElement('button');physical.type='button';physical.className='desk-folder pf-physical-target';physical.dataset.dropPhysical='1';physical.dataset.folder=folder;physical.style.setProperty('--fc','#456e68');const label=document.createElement('strong');label.textContent=folder||'Корень';const sub=document.createElement('small');sub.textContent='Физическая папка · тест';physical.append(label,sub);physical.disabled=busy;physical.onclick=()=>{const visible=[...grid.querySelectorAll('.photo-card')].filter(c=>selected.has(c.dataset.photoUid));if(visible.length)drop(physical,visible[0],null);else status.textContent='Перетащите снимки или выделите их с Ctrl / Shift.';};tray.append(physical)}}tray.append(status)}const status=document.createElement('p');status.className='desk-status';status.setAttribute('role','status');status.textContent=window.pfDeskPhysicalEnabled?'Выберите папки или альбомы · Ctrl / Shift для группы':'Перетащите фото в альбом · Ctrl / Shift для выбора';window.addEventListener('pf-physical-folders',()=>{if(!tray.hidden)trayRender()});new MutationObserver(()=>{if(albums)renderArchive();else if(!tray.hidden)trayRender()}).observe(document.querySelector('#album-list'),{childList:true,subtree:true});function mark(){for(const c of grid.querySelectorAll('.photo-card'))c.classList.toggle('desk-selected',selected.has(c.dataset.photoUid))}async function drop(f,c,ghost){
   if(busy){ghost?.remove();return}busy=true;
   const targetRect=f.getBoundingClientRect(),scope=grid.dataset.deskScope,id=f.dataset.dropAlbum;
   const visible=new Set([...grid.querySelectorAll('.photo-card')].map(el=>el.dataset.photoUid));
@@ -899,10 +940,11 @@ document.addEventListener('click',function(e){var t=e.target.closest('.nav-toggl
   const done=[],errors=[];
   try{
     if(f.dataset.dropPhysical){
-      if(ids.length!==1){status.textContent='Физический перенос пока доступен для одного снимка.';return;}
       ghost?.remove();ghost=null;
-      try{const item=await window.pfDeskPhysicalMove(scope,ids[0]);if(item){undo.push([item]);status.textContent=item.refreshOk?'Файл перемещён · можно отменить':'Файл перемещён, но каталог требует обновления.';}else status.textContent='Перемещение отменено.';}
-      catch(e){status.textContent='Ошибка: '+(e.message||e);}
+      try{const result=await window.pfDeskPhysicalMove(scope,ids,f.dataset.folder||'');
+        if(result){if(result.items.length)undo.push(result.items.slice().reverse());status.textContent=result.error?'Перенесено: '+result.items.length+' · '+result.error:'Перенесено: '+result.items.length+(result.items.every(item=>item.refreshOk)?' · можно отменить':' · обновите каталог');}
+        else status.textContent='Перемещение отменено.';
+      }catch(e){status.textContent='Ошибка: '+(e.message||e);}
       return;
     }
     for(const uid of ids){try{const item=await window.pfDeskSort(scope,id,uid);if(item)done.push(item);}catch(e){errors.push(e.message);}}

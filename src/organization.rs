@@ -563,6 +563,68 @@ fn checked_path(root: &Path, rel: &Path, allow_missing: bool) -> Result<PathBuf,
     Ok(cur)
 }
 
+/// Strict, portable relative names for the isolated organizer. Reject aliases
+/// and Windows device names before any filesystem operation.
+pub fn desk_relative_path(value: &str) -> Result<PathBuf, Error> {
+    if value.is_empty() || value.encode_utf16().count() > 512 {
+        return Err(Error::Unsafe("empty or overly long relative path".into()));
+    }
+    for part in value.split('/') {
+        let stem = part.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+        let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+            || ["COM", "LPT"].iter().any(|prefix| stem.strip_prefix(*prefix)
+                .is_some_and(|suffix| matches!(suffix, "1"|"2"|"3"|"4"|"5"|"6"|"7"|"8"|"9"|"¹"|"²"|"³")));
+        if part.is_empty() || part == "." || part == ".." || part.starts_with(' ')
+            || part.ends_with('.') || part.ends_with(' ') || reserved
+            || part.encode_utf16().count() > 255
+            || part.chars().any(|c| c.is_control() || matches!(c, '\\'|':'|'<'|'>'|'"'|'|'|'?'|'*')) {
+            return Err(Error::Unsafe(format!("invalid folder or file name: {part}")));
+        }
+    }
+    Ok(PathBuf::from(value))
+}
+
+/// Include empty folders, never traverse reparse points, and bound the result.
+pub fn desk_folders(root: &Path) -> Result<Vec<String>, Error> {
+    let root = canonical_root(root)?;
+    let _lock = acquire_root_lock(&root)?;
+    let mut folders = vec![String::new()];
+    let mut pending = vec![(root, String::new())];
+    while let Some((directory, parent)) = pending.pop() {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let metadata = fs::symlink_metadata(entry.path())?;
+            if !metadata.is_dir() || is_reparse(&metadata) { continue; }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue; };
+            let relative = if parent.is_empty() { name.to_string() } else { format!("{parent}/{name}") };
+            if desk_relative_path(&relative).is_err() { continue; }
+            if folders.len() >= 1024 { return Err(Error::Unsafe("too many test folders".into())); }
+            folders.push(relative.clone());
+            pending.push((entry.path(), relative));
+        }
+    }
+    folders.sort();
+    Ok(folders)
+}
+
+/// Only create a new directory below an existing checked parent; no overwrite.
+pub fn desk_create_folder(root: &Path, relative: &str) -> Result<(), Error> {
+    let root = canonical_root(root)?;
+    let _lock = acquire_root_lock(&root)?;
+    let path = desk_relative_path(relative)?;
+    let parent = path.parent().ok_or_else(|| Error::Unsafe("missing parent".into()))?;
+    if !parent.as_os_str().is_empty() {
+        let directory = checked_path(&root, parent, false)?;
+        if !fs::symlink_metadata(directory)?.is_dir() {
+            return Err(Error::Unsafe("parent is not a directory".into()));
+        }
+    }
+    let destination = checked_path(&root, &path, true)?;
+    fs::create_dir(destination)?;
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct CatalogHeader {
     id: String,

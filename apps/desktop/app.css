@@ -604,3 +604,14 @@ body[data-pf-palette="retro"] #viewer.pf-frame-mode .vw-body{background:#152626!
 .pf-physical-dialog button{min-height:40px;padding:0 18px;border-radius:20px;border:1px solid #ffffff36;background:#ffffff18;color:inherit;cursor:pointer;}
 .pf-physical-dialog button[type="submit"]{background:#d2e2d8;color:#203a37;}
 .pf-physical-dialog button:disabled{opacity:.5;cursor:default;}
+
+
+/* Group organizer controls; reuse the accepted desk palette and spacing. */
+#app .pf-desk-modes{display:flex;gap:4px;padding:3px;border:1px solid #ffffff26;border-radius:18px;flex:1 0 100%;}
+#app .pf-desk-modes>button{flex:1;min-height:34px;padding:4px 12px;border:0;border-radius:15px;background:transparent;color:inherit;font:inherit;}
+#app .pf-desk-modes>button[aria-pressed="true"]{background:#ffffff25;}
+#app .pf-physical-target strong{overflow-wrap:anywhere;}
+.pf-batch-dialog{width:min(670px,calc(100vw - 32px));max-height:calc(100vh - 40px);overflow:auto;}
+.pf-batch-dialog small{opacity:.85;line-height:1.4;}
+.pf-batch-rows{display:grid;gap:12px;max-height:42vh;overflow:auto;padding:2px;}
+.pf-batch-row{display:grid;gap:6px;}

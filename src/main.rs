@@ -840,6 +840,12 @@ fn prepare_desk_test(base: &Path) -> Result<DeskTest, Box<dyn std::error::Error>
     std::fs::copy(source.join("01.png"), source.join("02.png"))?;
     image::RgbImage::from_pixel(480, 640, image::Rgb([164, 138, 184]))
         .save(source.join("03.png"))?;
+    std::fs::create_dir(source.join("Семья"))?;
+    std::fs::create_dir(source.join("Путешествия"))?;
+    image::RgbImage::from_fn(800, 540, |x,y| image::Rgb([(x % 255) as u8, (y % 255) as u8, 110]))
+        .save(source.join("04.png"))?;
+    image::RgbImage::from_fn(540, 800, |x,y| image::Rgb([180, (x % 255) as u8, (y % 255) as u8]))
+        .save(source.join("05.png"))?;
     Ok(DeskTest { source: source.canonicalize()?, data: data.canonicalize()? })
 }
 
@@ -1328,69 +1334,123 @@ struct DeskMoveRequest {
     to: String,
 }
 
-fn validate_desk_move(state: &AppState, db: &Connection, request: &DeskMoveRequest) -> Result<PathBuf, String> {
+fn desk_test_catalog_root(state: &AppState, db: &Connection) -> Result<(PathBuf, String), String> {
     let root = state.desk_test_root.as_ref()
         .ok_or("Физические операции доступны только в изолированном тесте.")?;
     if !state.scan_ok.load(Ordering::Acquire) {
         return Err("Каталог требует проверки; запись остановлена.".into());
     }
     let roots = registered_source_roots(db).map_err(|e| e.to_string())?;
-    if roots.len() != 1 || roots[0].root_id != request.source_id ||
-        roots[0].status != "active" || roots[0].canonical_root != *root {
+    if roots.len() != 1 || roots[0].status != "active" || roots[0].canonical_root != *root {
         return Err("Источник не принадлежит синтетической медиатеке.".into());
     }
-    let from = Path::new(&request.from);
-    let to = Path::new(&request.to);
-    // First UI checkpoint deliberately supports just one physical target.
-    if to.parent() != Some(Path::new("Разобранные")) ||
-        to.file_name().is_none() || from.extension() != to.extension() ||
-        request.to.len() > 512 {
-        return Err("Выберите имя с исходным расширением в папке «Разобранные».".into());
+    Ok((root.clone(), roots[0].root_id.clone()))
+}
+
+fn validate_desk_batch(state: &AppState, db: &Connection, requests: &[DeskMoveRequest]) -> Result<PathBuf, String> {
+    let (root, source_id) = desk_test_catalog_root(state, db)?;
+    if requests.is_empty() || requests.len() > 48 {
+        return Err("Выберите от 1 до 48 фотографий.".into());
     }
-    let matched: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM photos WHERE uid=?1 AND source_id=?2 AND rel_path=?3 AND status='active')",
-        rusqlite::params![request.uid, request.source_id, request.from], |row| row.get(0),
-    ).map_err(|e| e.to_string())?;
-    if !matched {
-        return Err("Фотография изменилась; обновите каталог.".into());
+    let mut uids = std::collections::HashSet::new();
+    let mut moves = Vec::new();
+    for request in requests {
+        if request.source_id != source_id || !uids.insert(&request.uid) {
+            return Err("Повторный UID или другой источник.".into());
+        }
+        let from = organization::desk_relative_path(&request.from).map_err(|e| e.to_string())?;
+        let to = organization::desk_relative_path(&request.to).map_err(|e| e.to_string())?;
+        if from.extension() != to.extension() {
+            return Err("Расширение исходного файла должно сохраняться.".into());
+        }
+        let matched: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM photos WHERE uid=?1 AND source_id=?2 AND rel_path=?3 AND status='active')",
+            rusqlite::params![request.uid, request.source_id, request.from], |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
+        if !matched {
+            return Err("Фотография изменилась; обновите каталог.".into());
+        }
+        let conflict: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM photos WHERE source_id=?1 AND rel_path=?2 COLLATE NOCASE AND status='active' AND uid<>?3)",
+            rusqlite::params![request.source_id, request.to, request.uid], |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
+        if conflict { return Err(format!("Путь уже занят в каталоге: {}", request.to)); }
+        moves.push(OrganizationMove { from, to });
     }
-    organization::preview(root, &OrganizationPlan {
-        moves: vec![OrganizationMove { from: from.to_path_buf(), to: to.to_path_buf() }],
-    }).map_err(|e| e.to_string())?;
-    Ok(root.clone())
+    // One combined preflight also detects duplicate targets before any write.
+    organization::preview(&root, &OrganizationPlan { moves }).map_err(|e| e.to_string())?;
+    Ok(root)
 }
 
 #[tauri::command]
-fn catalog_desk_preview(state: tauri::State<'_, AppState>, request: DeskMoveRequest) -> Result<u64, String> {
+fn catalog_desk_folders(state: tauri::State<'_, AppState>) -> Result<Vec<String>, String> {
     let db = state.db.lock().map_err(|_| "database lock poisoned".to_string())?;
-    validate_desk_move(&state, &db, &request)?;
+    let (root, _) = desk_test_catalog_root(&state, &db)?;
+    organization::desk_folders(&root).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn catalog_desk_create_folder(state: tauri::State<'_, AppState>, relative: String) -> Result<(), String> {
+    let db = state.db.lock().map_err(|_| "database lock poisoned".to_string())?;
+    let (root, _) = desk_test_catalog_root(&state, &db)?;
+    organization::desk_create_folder(&root, &relative).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn catalog_desk_preview(state: tauri::State<'_, AppState>, requests: Vec<DeskMoveRequest>) -> Result<u64, String> {
+    let db = state.db.lock().map_err(|_| "database lock poisoned".to_string())?;
+    validate_desk_batch(&state, &db, &requests)?;
     photoframe_sync::revision(&db).map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
+struct DeskMoveOutcome {
+    uid: String,
+    from: String,
+    to: String,
+    id: String,
+}
+
+#[derive(Serialize)]
+struct DeskBatchOutcome {
+    completed: Vec<DeskMoveOutcome>,
+    error: Option<String>,
 }
 
 #[tauri::command]
 fn catalog_desk_move(
-    state: tauri::State<'_, AppState>, request: DeskMoveRequest, revision: u64, confirmed: bool,
-) -> Result<String, String> {
+    state: tauri::State<'_, AppState>, requests: Vec<DeskMoveRequest>, revision: u64, confirmed: bool,
+) -> Result<DeskBatchOutcome, String> {
     if !confirmed { return Err("Требуется подтверждение переноса.".into()); }
     let mut db = state.db.lock().map_err(|_| "database lock poisoned".to_string())?;
-    let root = validate_desk_move(&state, &db, &request)?;
+    let root = validate_desk_batch(&state, &db, &requests)?;
     if photoframe_sync::revision(&db).map_err(|e| e.to_string())? != revision {
         return Err("Каталог изменился после предпросмотра. Повторите подтверждение.".into());
     }
     let mut history = state.desk_test_history.lock().map_err(|_| "history lock poisoned".to_string())?;
     state.scan_ok.store(false, Ordering::Release);
-    let result = organization::catalog_move_for_desk_test(
-        &mut db, &root, &request.source_id, &request.uid,
-        Path::new(&request.from), Path::new(&request.to), &state.data_dir.join("organization-journals"),
-    );
-    match result {
-        Ok(id) => {
-            history.push(id.clone());
-            state.scan_ok.store(true, Ordering::Release);
-            Ok(id)
+    let mut completed = Vec::new();
+    for request in requests {
+        match organization::catalog_move_for_desk_test(
+            &mut db, &root, &request.source_id, &request.uid,
+            Path::new(&request.from), Path::new(&request.to), &state.data_dir.join("organization-journals"),
+        ) {
+            Ok(id) => {
+                history.push(id.clone());
+                completed.push(DeskMoveOutcome { uid: request.uid, from: request.from, to: request.to, id });
+            }
+            Err(e) => {
+                // A batch is not an atomic filesystem transaction. Preserve and
+                // report the completed prefix; never guess about the failed move.
+                return Ok(DeskBatchOutcome {
+                    completed,
+                    error: Some(format!("Операция прервана; дальнейшая запись заблокирована: {e}")),
+                });
+            }
         }
-        Err(e) => Err(format!("Файловая операция остановлена, дальнейшая запись заблокирована: {e}")),
     }
+    state.scan_ok.store(true, Ordering::Release);
+    Ok(DeskBatchOutcome { completed, error: None })
 }
 
 #[tauri::command]
@@ -1852,6 +1912,8 @@ fn run(trace: StartupTrace) -> Result<(), Box<dyn std::error::Error>> {
             choose_organization_root,
             preview_organization,
             list_organization_journals,
+            catalog_desk_folders,
+            catalog_desk_create_folder,
             catalog_desk_preview,
             catalog_desk_move,
             catalog_desk_undo,
