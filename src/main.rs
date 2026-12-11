@@ -81,6 +81,7 @@ struct AppState {
     desk_test_root: Option<PathBuf>,
     desk_test_hashes: Option<Vec<String>>,
     desk_test_id: Option<Uuid>,
+    desk_gateway: Option<DeskGateway>,
 }
 
 fn publish_scan_progress(state: &AppState, progress: ScanProgress) {
@@ -213,7 +214,7 @@ async fn snapshot(
     Query(q): Query<Paging>,
 ) -> Result<Response, (StatusCode, String)> {
     let include_folder = q.include_folder.unwrap_or(false);
-    if include_folder && !is_loopback_peer(remote) {
+    if include_folder && (!is_loopback_peer(remote) || s.desk_gateway.is_some()) {
         return Err((StatusCode::FORBIDDEN, "folder data is local-only".into()));
     }
     let db =
@@ -446,6 +447,9 @@ fn desk_internal(_: rusqlite::Error) -> DeskHttpError {
 }
 fn desk_guard(s: &AppState, remote: SocketAddr, headers: &HeaderMap, write: bool) -> Result<(), DeskHttpError> {
     let host = format!("127.0.0.1:{}", s.api_port);
+    if s.desk_gateway.is_some() {
+        return desk_gateway_guard(s, remote, headers, true, write);
+    }
     let origin = format!("http://{host}");
     if s.lan_enabled || !is_loopback_peer(remote) || s.desk_test_id.is_none()
         || headers.get(header::HOST).and_then(|v| v.to_str().ok()) != Some(host.as_str())
@@ -461,7 +465,7 @@ async fn desk_capabilities_api(
     desk_guard(&s, remote, &headers, false)?;
     let db = s.db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock".into()))?;
     desk_test_catalog_root(&s, &db).map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "synthetic source not validated".into()))?;
-    Ok(Json(serde_json::json!({"album_write":true,"session":s.desk_test_id})))
+    Ok(Json(serde_json::json!({"album_write":true,"session":s.desk_test_id,"transport":if s.desk_gateway.is_some(){"https-gateway"}else{"loopback"}})))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -970,6 +974,92 @@ fn add_tauri_cors_headers(headers: &mut axum::http::HeaderMap, origin: Option<&s
     }
 }
 
+// Dedicated synthetic HTTPS gateway. The existing desktop router is NEVER
+// mounted here. TLS terminates in an explicitly configured local Caddy process.
+// Forwarded-Proto / Forwarded / client address headers are not trusted.
+#[derive(Clone)]
+struct DeskGateway {
+    origin: String,
+    proxy_key: String,
+    bearer: String,
+    started: std::time::Instant,
+}
+impl DeskGateway {
+    fn from_env() -> Result<Self, Box<dyn std::error::Error>> {
+        let origin = std::env::var("PFS_DESK_GATEWAY_ORIGIN")?;
+        let authority = origin.strip_prefix("https://").ok_or("Gateway requires HTTPS.")?;
+        let address: std::net::SocketAddrV4 = authority.parse().map_err(|_| "Gateway requires a private IPv4 and explicit port.")?;
+        // Canonical origin prevents alternate host spellings, embedded credentials,
+        // paths, public interfaces and default-port normalization ambiguity.
+        if !address.ip().is_private() || address.port() < 1024 || origin != format!("https://{address}") {
+            return Err("Gateway requires canonical private IPv4 HTTPS origin with port >= 1024.".into());
+        }
+        let proxy_key = std::env::var("PFS_DESK_GATEWAY_KEY")?;
+        let bearer = std::env::var("PFS_DESK_GATEWAY_TOKEN")?;
+        let valid_secret = |v: &str| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit());
+        if !valid_secret(&proxy_key) || !valid_secret(&bearer) || proxy_key == bearer {
+            return Err("Gateway needs two different random 64-hex secrets.".into());
+        }
+        Ok(Self { origin, proxy_key, bearer: format!("Bearer {bearer}"), started: std::time::Instant::now() })
+    }
+}
+fn desk_single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    if values.next().is_some() { None } else { Some(value) }
+}
+fn desk_gateway_guard(s: &AppState, remote: SocketAddr, headers: &HeaderMap, api: bool, write: bool) -> Result<(), DeskHttpError> {
+    let forbidden = || (StatusCode::FORBIDDEN, "gateway request rejected".to_string());
+    let gateway = s.desk_gateway.as_ref().ok_or_else(forbidden)?;
+    let host = format!("127.0.0.1:{}", s.api_port);
+    if s.lan_enabled || s.desk_test_id.is_none() || !remote.ip().is_loopback()
+        || gateway.started.elapsed() >= std::time::Duration::from_secs(8*60*60)
+        || desk_single_header(headers,"host") != Some(host.as_str())
+        || !desk_single_header(headers,"x-pfs-gateway-key").is_some_and(|v| constant_time_equal(v.as_bytes(),gateway.proxy_key.as_bytes())) {
+        return Err(forbidden());
+    }
+    if api && !desk_single_header(headers,"authorization").is_some_and(|v| constant_time_equal(v.as_bytes(),gateway.bearer.as_bytes())) {
+        return Err((StatusCode::UNAUTHORIZED,"desk pairing token required".into()));
+    }
+    if write && desk_single_header(headers,"origin") != Some(gateway.origin.as_str()) {
+        return Err(forbidden());
+    }
+    Ok(())
+}
+async fn desk_gateway_auth(
+    State(s): State<AppState>, ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    request: Request, next: Next,
+) -> Response {
+    let api = request.uri().path().starts_with("/api/");
+    let write = request.method() != axum::http::Method::GET && request.method() != axum::http::Method::HEAD;
+    let mut response = match desk_gateway_guard(&s,remote,request.headers(),api,write) {
+        Ok(()) => next.run(request).await,
+        Err(error) => error.into_response(),
+    };
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL,HeaderValue::from_static("no-store"));
+    headers.insert(header::REFERRER_POLICY,HeaderValue::from_static("no-referrer"));
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS,HeaderValue::from_static("nosniff"));
+    headers.insert(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"));
+    response
+}
+fn desk_gateway_router(state: AppState) -> Router {
+    Router::new()
+        .route("/ipad/desk/", get(|| async { Html(include_str!("../ipad/desk.html")) }))
+        .route("/ipad/desk.js", get(|| async { ([(header::CONTENT_TYPE,"application/javascript; charset=utf-8")],include_str!("../ipad/desk.js")) }))
+        .route("/api/v1/snapshot", get(snapshot))
+        .route("/api/v1/previews/:uid", get(preview))
+        .route("/api/v1/albums", get(albums_api))
+        .route("/api/v1/albums/:album_id/photos", get(album_photos_api))
+        .route("/api/v1/desk/capabilities", get(desk_capabilities_api))
+        .route("/api/v1/desk/album-batch", axum::routing::post(desk_album_batch_api))
+        .route("/api/v1/desk/album-undo", axum::routing::post(desk_album_undo_api))
+        .route("/api/v1/desk/album-create", axum::routing::post(desk_album_create_api))
+        .layer(axum::extract::DefaultBodyLimit::max(64*1024))
+        .layer(middleware::from_fn_with_state(state.clone(),desk_gateway_auth))
+        .with_state(state)
+}
+
 fn router(state: AppState) -> Router {
     let api = Router::new()
         .route("/healthz", get(health))
@@ -1329,6 +1419,7 @@ fn initialize_state(
         desk_test_root: desk_test.map(|test| test.source.clone()),
         desk_test_hashes: desk_test.map(|test| test.hashes.clone()),
         desk_test_id: desk_test.map(|test| test.id),
+        desk_gateway: None,
     })
 }
 
@@ -1350,7 +1441,8 @@ fn bind_listener(
 }
 
 async fn serve(listener: tokio::net::TcpListener, state: AppState) -> Result<(), std::io::Error> {
-    serve_router(listener, router(state)).await
+    let routes = if state.desk_gateway.is_some() { desk_gateway_router(state) } else { router(state) };
+    serve_router(listener, routes).await
 }
 
 async fn serve_router(
@@ -2652,6 +2744,20 @@ fn run(trace: StartupTrace) -> Result<(), Box<dyn std::error::Error>> {
         .and_then(std::ffi::OsStr::to_str)
     {
         Some("--organizer-self-test") => return organizer_self_test(),
+        Some("--ipad-desk-gateway-test") => {
+            let gateway = DeskGateway::from_env()?;
+            let base = std::env::args_os().nth(2).ok_or("Укажите существующую тестовую папку.")?;
+            let (listener,port) = bind_listener(false)?;
+            let test = prepare_desk_test(Path::new(&base))?;
+            let mut state = initialize_state(port,false,Some(&test))?;
+            {
+                let db = state.db.lock().map_err(|_| "database lock poisoned")?;
+                desk_test_catalog_root(&state,&db)?;
+            }
+            println!("Тестовый HTTPS-фотостол: {}/ipad/desk/ (до 8 часов)",gateway.origin);
+            state.desk_gateway = Some(gateway);
+            return run_headless(listener,state);
+        },
         Some("--browser") => return run_in_browser(&trace),
         Some("--probe-webview2") => return run_webview_probe(trace),
         _ => {}
