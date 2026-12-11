@@ -843,6 +843,8 @@ struct DeskTestMarker {
     id: Uuid,
     source: PathBuf,
     hashes: Vec<String>,
+    #[serde(default)]
+    volume_identity: Option<String>,
 }
 
 struct DeskTest {
@@ -867,6 +869,51 @@ fn desk_regular_path(path: &Path, directory: bool) -> Result<(), Box<dyn std::er
     Ok(())
 }
 
+#[cfg(windows)]
+fn desk_volume_identity(root: &Path) -> std::io::Result<String> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetVolumeInformationByHandleW(handle: *mut c_void, name: *mut u16, name_size: u32,
+            serial: *mut u32, max_component: *mut u32, flags: *mut u32,
+            fs_name: *mut u16, fs_size: u32) -> i32;
+    }
+    let handle = OpenOptions::new().read(true).custom_flags(0x02000000).open(root)?;
+    let mut serial = 0u32;
+    let mut fs_name = [0u16; 64];
+    let result = unsafe { GetVolumeInformationByHandleW(handle.as_raw_handle(), std::ptr::null_mut(), 0,
+        &mut serial, std::ptr::null_mut(), std::ptr::null_mut(), fs_name.as_mut_ptr(), fs_name.len() as u32) };
+    if result == 0 { return Err(std::io::Error::last_os_error()); }
+    let end = fs_name.iter().position(|&c| c == 0).unwrap_or(fs_name.len());
+    Ok(format!("win:{serial:08x}:{}", String::from_utf16_lossy(&fs_name[..end])))
+}
+
+#[cfg(unix)]
+fn desk_volume_identity(root: &Path) -> std::io::Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(format!("unix:{}", std::fs::metadata(root)?.dev()))
+}
+
+#[cfg(not(any(windows, unix)))]
+fn desk_volume_identity(_: &Path) -> std::io::Result<String> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "volume identity unavailable"))
+}
+
+fn desk_verify_volume(data: &Path, root: &Path, id: Uuid) -> Result<(), String> {
+    let marker_path = data.join("desk-session.json");
+    desk_regular_path(&marker_path, false).map_err(|e| e.to_string())?;
+    if std::fs::metadata(&marker_path).map_err(|e| e.to_string())?.len() > 16384 {
+        return Err("Некорректный маркер источника.".into());
+    }
+    let marker: DeskTestMarker = serde_json::from_reader(File::open(marker_path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let current = desk_volume_identity(root).map_err(|e| e.to_string())?;
+    if marker.id != id || marker.source != root || marker.volume_identity.as_deref() != Some(current.as_str()) {
+        return Err("Том источника не подтверждён. Создайте новую изолированную сессию.".into());
+    }
+    Ok(())
+}
+
 fn resume_desk_test(id: Uuid) -> Result<DeskTest, Box<dyn std::error::Error>> {
     let temp = std::env::temp_dir().canonicalize()?;
     let data = temp.join(format!("PhotoFrame-DeskData-{id}"));
@@ -886,6 +933,7 @@ fn resume_desk_test(id: Uuid) -> Result<DeskTest, Box<dyn std::error::Error>> {
     if source != marker.source || source.file_name().and_then(|name| name.to_str()) != Some(format!("PhotoFrame-DeskTest-{id}").as_str()) {
         return Err("Источник не является ранее созданной тестовой папкой.".into());
     }
+    desk_verify_volume(&data, &source, id)?;
     desk_regular_path(&data.join("catalog.sqlite3"), false)?;
     let mut hashes = marker.hashes;
     hashes.sort();
@@ -937,7 +985,7 @@ fn prepare_desk_test(base: &Path) -> Result<DeskTest, Box<dyn std::error::Error>
         hashes.push(format!("{:x}", Sha256::digest(std::fs::read(source.join(format!("{index:02}.png")))?)));
     }
     hashes.sort();
-    let marker = DeskTestMarker { id, source: source.clone(), hashes: hashes.clone() };
+    let marker = DeskTestMarker { id, source: source.clone(), hashes: hashes.clone(), volume_identity: Some(desk_volume_identity(&source)?) };
     let mut marker_file = OpenOptions::new().create_new(true).write(true).open(data.join("desk-session.json"))?;
     serde_json::to_writer(&mut marker_file, &marker)?;
     marker_file.sync_all()?;
@@ -1451,6 +1499,7 @@ fn desk_test_catalog_root(state: &AppState, db: &Connection) -> Result<(PathBuf,
         return Err("Путь источника изменился; запись запрещена.".into());
     }
     std::fs::read_dir(root).map_err(|e| e.to_string())?;
+    desk_verify_volume(&state.data_dir, root, state.desk_test_id.ok_or("Нет идентификатора сессии.")?)?;
     let roots = registered_source_roots(db).map_err(|e| e.to_string())?;
     if roots.len() != 1 || roots[0].status != "active" || roots[0].canonical_root != *root {
         return Err("Источник не принадлежит синтетической медиатеке.".into());
@@ -1716,6 +1765,7 @@ fn catalog_desk_restore_copy(state: tauri::State<'_, AppState>, backup_id: Strin
     let session = state.desk_test_id.ok_or("Доступно только в тестовой сессии.")?;
     let root = state.desk_test_root.as_ref().ok_or("Нет тестового источника.")?;
     let hashes = state.desk_test_hashes.as_deref().ok_or("Нет контрольных хешей.")?;
+    desk_verify_volume(&state.data_dir, root, session)?;
     let id = Uuid::parse_str(&backup_id).map_err(|_| "Некорректный идентификатор копии.")?;
     let directory = state.data_dir.join(format!("catalog-backup-{id}"));
     desk_regular_path(&directory, true).map_err(|e| e.to_string())?;
