@@ -4,6 +4,7 @@
  const cards=new Map(), selected=new Set(), seen=new Set(), history=[];
  let saved={positions:{},hidden:{},zoom:1}, storageKey=null, skipped=0;
  let writable=false, lastAction=null, albumRows=[], albumEpoch=0;
+ const httpsMode=location.protocol==='https:'&&window.isSecureContext===true;
  const hideButton=document.createElement('button'), resetButton=document.createElement('button'), sortUndo=document.createElement('button'), createButton=document.createElement('button');
  sortUndo.textContent='Отменить сортировку'; createButton.textContent='Создать альбом';
  hideButton.textContent='Убрать со стола'; resetButton.textContent='Начать заново';
@@ -55,8 +56,8 @@
   const epoch=++albumEpoch;
   const capability=await json('/api/v1/desk/capabilities').catch(()=>null);
   if(epoch!==albumEpoch)return;
-  writable=capability?.album_write===true&&location.origin==='http://127.0.0.1:'+location.port;
-  mode.textContent=writable?'Тестовая сортировка · только альбомы':'Только чтение · сортировка по сети закрыта';
+  writable=capability?.album_write===true&&((capability.transport==='loopback'&&location.origin==='http://127.0.0.1:'+location.port)||(capability.transport==='https-gateway'&&httpsMode));
+  mode.textContent=writable?(httpsMode?'Защищённый тестовый режим · только альбомы':'Тестовая сортировка · только альбомы'):'Только чтение · сортировка недоступна';
   try{
    const data=await json('/api/v1/albums');
    if(epoch!==albumEpoch)return;
@@ -153,6 +154,35 @@
   }catch(e){await recoverWrite(e);}finally{busy=false;controls();}
   if(ok&&cards.size<48&&!complete)await refill();
  };
+ if(httpsMode){
+  const frame=document.querySelector('header a[href="/ipad/"]');if(frame)frame.hidden=true;
+  const label=document.querySelector('label[for="token"]');if(label)label.textContent='Токен доступа к фотостолу';
+  const hint=$('connect').querySelector('p');if(hint)hint.textContent='Защищённое HTTPS-подключение. Используйте только проверенный сертификат. Токен остаётся в памяти вкладки.';
+ }
+ // Reconcile album revisions without repositioning neighboring cards.
+ // Only a successful explicit connection can resume writes after a failure.
+ async function pollAlbums(){
+  if(!identity||!writable||busy||drag||document.visibilityState==='hidden')return;
+  busy=true;controls();let changed=false;
+  try{
+   const current=await json('/api/v1/snapshot?page_size=1');
+   if(current.library_id!==identity.library_id||current.generation!==identity.generation||
+      !Number.isSafeInteger(current.revision)||current.revision<identity.revision||current.total!==total){
+    throw Error('Медиатека изменилась. Обновите стол.');
+   }
+   if(current.revision!==identity.revision){
+    lastAction=null;identity={...identity,revision:current.revision};cursor=null;complete=false;seen.clear();skipped=0;changed=true;
+   }
+   await albums();
+   if(!writable)lastAction=null;
+   if(changed)message('Альбомы обновлены. Раскладка сохранена.');
+  }catch(e){
+   writable=false;lastAction=null;mode.textContent='Запись приостановлена · обновите стол';
+   message('Связь или каталог изменились. Обновите стол перед продолжением.');
+  }finally{busy=false;controls();}
+  if(changed&&writable&&cards.size<48&&!complete)await refill();
+ }
+ if(httpsMode)window.setInterval(pollAlbums,15000);
  $('connect').addEventListener('submit',async e=>{e.preventDefault();if(busy||drag)return;token=$('token').value.trim();$('token').value='';release();await load();if(identity)await albums();});
  $('refresh').onclick=async()=>{if(busy||drag)return;release();await load();if(identity)await albums();};$('more').onclick=load;$('clear').onclick=()=>{if(busy||drag)return;selected.clear();paint();};$('view').onclick=()=>openView([...selected]);$('close-view').onclick=()=>$('viewer').close();$('undo').onclick=()=>{if(drag||busy)return;for(const p of history.pop()||[]){const c=cards.get(p.id);if(c){Object.assign(c,{x:p.x,y:p.y});place(c);remember(c);}}persist();bounds();controls();};$('zoom').oninput=e=>{if(drag||busy){e.target.value=zoom*100;return;}zoom=Number(e.target.value)/100;saved.zoom=zoom;persist();for(const c of cards.values())place(c);bounds();};hideButton.onclick=()=>{if(busy||drag)return;for(const id of selected){const c=cards.get(id);if(!c)continue;saved.hidden[id]=c.hash;delete saved.positions[id];URL.revokeObjectURL(c.url);c.el.remove();cards.delete(id);}selected.clear();history.length=0;persist();bounds();controls();message('Снимки скрыты только на этом устройстве. Альбомы и файлы не изменены.');if(cards.size<48&&!complete)load();};resetButton.onclick=async()=>{if(busy||drag||!window.confirm('Вернуть все локально скрытые снимки и сбросить раскладку?'))return;try{if(storageKey)localStorage.removeItem(storageKey);}catch(e){message('Не удалось очистить локальные настройки.');return;}release();await load();if(identity)await albums();};window.addEventListener('resize',bounds);controls();
 })();
