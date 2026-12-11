@@ -56,10 +56,20 @@ try {
     for ($i=0; $i -lt 60; $i++) {
         if ($backend.HasExited) { throw 'Тестовый сервер завершился до готовности.' }
         try {
-            $result = Invoke-RestMethod -Uri 'http://127.0.0.1:8766/api/v1/desk/capabilities' -Headers @{
-                'X-PFS-Gateway-Key' = $env:PFS_DESK_GATEWAY_KEY
-                'Authorization' = "Bearer $token"
-            } -TimeoutSec 2
+            # Never send either credential through a configured system HTTP proxy.
+            $request = [System.Net.HttpWebRequest]::Create('http://127.0.0.1:8766/api/v1/desk/capabilities')
+            $request.Proxy = $null
+            $request.AllowAutoRedirect = $false
+            $request.Timeout = 2000
+            $request.ReadWriteTimeout = 2000
+            $request.Headers['X-PFS-Gateway-Key'] = $env:PFS_DESK_GATEWAY_KEY
+            $request.Headers['Authorization'] = "Bearer $token"
+            $response = $request.GetResponse()
+            try {
+                $reader = New-Object IO.StreamReader($response.GetResponseStream())
+                try { $result = $reader.ReadToEnd() | ConvertFrom-Json }
+                finally { $reader.Dispose() }
+            } finally { $response.Dispose() }
             if ($result.album_write -eq $true -and $result.transport -eq 'https-gateway') { $ready = $true; break }
         } catch {}
         Start-Sleep -Milliseconds 500
