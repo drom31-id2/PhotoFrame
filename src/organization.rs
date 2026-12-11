@@ -5,6 +5,7 @@
 //! Existing files are never overwritten; cross-process per-root locks, atomic no-replace
 //! hard links, and content/object fingerprints protect apply and rollback races.
 
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -13,6 +14,7 @@ use std::{
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
 };
+use uuid::Uuid;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Move {
@@ -37,10 +39,16 @@ pub enum Error {
     Conflict(String),
     WritesDisabled,
     InvalidJournal(String),
+    Database(rusqlite::Error),
 }
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
         Self::Io(e)
+    }
+}
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Database(e)
     }
 }
 impl std::fmt::Display for Error {
@@ -54,6 +62,7 @@ impl std::fmt::Display for Error {
                 "writes disabled; enable Options::allow_writes explicitly"
             ),
             Self::InvalidJournal(s) => write!(f, "invalid journal: {s}"),
+            Self::Database(e) => write!(f, "catalog database error: {e}"),
         }
     }
 }
@@ -531,6 +540,457 @@ fn checked_path(root: &Path, rel: &Path, allow_missing: bool) -> Result<PathBuf,
         return Err(Error::Unsafe(format!("escaped root: {}", cur.display())));
     }
     Ok(cur)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct CatalogHeader {
+    id: String,
+    root: PathBuf,
+    source_id: String,
+    uid: String,
+    from: PathBuf,
+    to: PathBuf,
+    sha256: String,
+    size: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "record", content = "value")]
+enum CatalogRecord {
+    Header { header: CatalogHeader },
+    CatalogApplied,
+    Complete,
+    Recovered,
+}
+
+#[derive(Default)]
+struct CatalogJournalState {
+    header: Option<CatalogHeader>,
+    applied: bool,
+    complete: bool,
+    recovered: bool,
+}
+
+fn append_catalog_record(file: &mut File, record: &CatalogRecord) -> Result<(), Error> {
+    serde_json::to_writer(&mut *file, record)
+        .map_err(|error| Error::InvalidJournal(error.to_string()))?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn catalog_manifest_state(path: &Path) -> Result<CatalogJournalState, Error> {
+    let mut bytes = Vec::new();
+    File::open(path)?.read_to_end(&mut bytes)?;
+    let mut lines: Vec<_> = bytes.split(|byte| *byte == b'\n').collect();
+    if !bytes.ends_with(b"\n") {
+        lines.pop(); // An interrupted final append is not a committed state transition.
+    }
+    let mut state = CatalogJournalState::default();
+    for (index, line) in lines
+        .into_iter()
+        .filter(|line| !line.is_empty())
+        .enumerate()
+    {
+        let record: CatalogRecord = serde_json::from_slice(line)
+            .map_err(|error| Error::InvalidJournal(error.to_string()))?;
+        match (index, record) {
+            (0, CatalogRecord::Header { header }) if state.header.is_none() => {
+                state.header = Some(header);
+            }
+            (_, CatalogRecord::CatalogApplied) if state.header.is_some() && !state.applied => {
+                state.applied = true;
+            }
+            (_, CatalogRecord::Complete) if state.applied && !state.complete => {
+                state.complete = true;
+            }
+            (_, CatalogRecord::Recovered)
+                if state.header.is_some() && !state.complete && !state.recovered =>
+            {
+                state.recovered = true;
+            }
+            _ => {
+                return Err(Error::InvalidJournal(
+                    "unexpected catalog journal state".into(),
+                ))
+            }
+        }
+    }
+    if state.header.is_none() || state.complete && state.recovered {
+        return Err(Error::InvalidJournal(
+            "missing or contradictory catalog header/state".into(),
+        ));
+    }
+    Ok(state)
+}
+
+fn catalog_paths(journal_dir: &Path, id: &str) -> (PathBuf, PathBuf) {
+    (
+        journal_dir.join(format!("{id}.catalog.jsonl")),
+        journal_dir.join(format!("{id}.fs.jsonl")),
+    )
+}
+
+fn normalized_rel(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn registered_catalog_root(
+    conn: &Connection,
+    root_id: &str,
+    expected_root: &Path,
+) -> Result<PathBuf, Error> {
+    let stored: String = conn
+        .query_row(
+            "SELECT canonical_root FROM source_roots WHERE root_id=?1 AND status='active'",
+            [root_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| Error::Conflict("source is not registered and active".into()))?;
+    let canonical = canonical_root(expected_root)?;
+    if PathBuf::from(stored) != canonical {
+        return Err(Error::Unsafe(
+            "selected root does not match the registered source".into(),
+        ));
+    }
+    Ok(canonical)
+}
+
+fn current_catalog_row(
+    conn: &Connection,
+    source_id: &str,
+    uid: &str,
+) -> Result<(String, String, u64, String), Error> {
+    conn.query_row(
+        "SELECT rel_path,sha256,size,status FROM photos WHERE uid=?1 AND source_id=?2",
+        params![uid, source_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )
+    .optional()?
+    .ok_or_else(|| Error::Conflict("indexed UID/source pair was not found".into()))
+}
+
+fn update_catalog_path(
+    conn: &mut Connection,
+    header: &CatalogHeader,
+    old_path: &Path,
+    new_path: &Path,
+    bump_revision: bool,
+) -> Result<(), Error> {
+    let old_rel = normalized_rel(old_path);
+    let new_rel = normalized_rel(new_path);
+    let new_name = new_path
+        .file_name()
+        .ok_or_else(|| Error::Unsafe("destination must name a file".into()))?
+        .to_string_lossy()
+        .into_owned();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let root: String = tx.query_row(
+        "SELECT canonical_root FROM source_roots WHERE root_id=?1 AND status='active'",
+        [&header.source_id],
+        |row| row.get(0),
+    )?;
+    if PathBuf::from(root) != header.root {
+        return Err(Error::Conflict(
+            "registered source changed during move".into(),
+        ));
+    }
+    let collisions: i64 = tx.query_row(
+        "SELECT count(*) FROM photos WHERE source_id=?1 AND rel_path=?2 AND status='active' AND uid<>?3",
+        params![header.source_id, new_rel, header.uid],
+        |row| row.get(0),
+    )?;
+    if collisions != 0 {
+        return Err(Error::Conflict(
+            "destination path is already indexed".into(),
+        ));
+    }
+    let changed = tx.execute(
+        "UPDATE photos SET rel_path=?1,name=?2 WHERE uid=?3 AND source_id=?4 AND rel_path=?5 AND sha256=?6 AND size=?7 AND status='active'",
+        params![new_rel, new_name, header.uid, header.source_id, old_rel, header.sha256, header.size],
+    )?;
+    if changed != 1 {
+        return Err(Error::Conflict(
+            "indexed row changed during filesystem operation".into(),
+        ));
+    }
+    if bump_revision {
+        tx.execute(
+            "UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='revision'",
+            [],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Move one explicitly indexed UID and journal enough information to recover the
+/// filesystem/catalog pair. The caller must keep ordinary production apply disabled.
+pub fn catalog_move(
+    conn: &mut Connection,
+    root: impl AsRef<Path>,
+    source_id: &str,
+    uid: &str,
+    from: impl AsRef<Path>,
+    to: impl AsRef<Path>,
+    journal_dir: impl AsRef<Path>,
+) -> Result<String, Error> {
+    let root = registered_catalog_root(conn, source_id, root.as_ref())?;
+    let from = from.as_ref();
+    let to = to.as_ref();
+    let (indexed_path, sha256, size, status) = current_catalog_row(conn, source_id, uid)?;
+    if status != "active" || indexed_path != normalized_rel(from) {
+        return Err(Error::Conflict(
+            "UID is not active at the requested source path".into(),
+        ));
+    }
+    let source = checked_path(&root, from, false)?;
+    let fingerprint = file_fingerprint(&source)?;
+    if fingerprint.sha256 != sha256 || fingerprint.size != size {
+        return Err(Error::Conflict(
+            "source file no longer matches the indexed UID".into(),
+        ));
+    }
+    let plan = Plan {
+        moves: vec![Move {
+            from: from.to_path_buf(),
+            to: to.to_path_buf(),
+        }],
+    };
+    preview(&root, &plan)?;
+    let directory = journal_dir.as_ref();
+    if let Ok(metadata) = fs::symlink_metadata(directory) {
+        if is_reparse(&metadata) || !metadata.is_dir() {
+            return Err(Error::Unsafe(
+                "catalog journal directory is not a regular directory".into(),
+            ));
+        }
+    }
+    fs::create_dir_all(directory)?;
+    let id = Uuid::new_v4().to_string();
+    let (manifest, filesystem_journal) = catalog_paths(directory, &id);
+    let header = CatalogHeader {
+        id: id.clone(),
+        root: root.clone(),
+        source_id: source_id.to_string(),
+        uid: uid.to_string(),
+        from: from.to_path_buf(),
+        to: to.to_path_buf(),
+        sha256,
+        size,
+    };
+    let mut journal = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&manifest)?;
+    append_catalog_record(
+        &mut journal,
+        &CatalogRecord::Header {
+            header: header.clone(),
+        },
+    )?;
+    drop(journal);
+
+    if let Err(error) = apply(
+        &root,
+        &plan,
+        &Options {
+            allow_writes: true,
+            journal: Some(filesystem_journal),
+        },
+    ) {
+        return Err(recover_after_failure(conn, directory, &manifest, error));
+    }
+    let destination = match checked_path(&root, to, false) {
+        Ok(path) => path,
+        Err(error) => return Err(recover_after_failure(conn, directory, &manifest, error)),
+    };
+    let destination_fingerprint = match file_fingerprint(&destination) {
+        Ok(value) => value,
+        Err(error) => return Err(recover_after_failure(conn, directory, &manifest, error)),
+    };
+    if destination_fingerprint != fingerprint {
+        let error = Error::Conflict("destination identity changed before catalog update".into());
+        return Err(recover_after_failure(conn, directory, &manifest, error));
+    }
+    if let Err(error) = update_catalog_path(conn, &header, from, to, true) {
+        return Err(recover_after_failure(conn, directory, &manifest, error));
+    }
+    let marker_result = (|| {
+        let mut journal = OpenOptions::new().append(true).open(&manifest)?;
+        append_catalog_record(&mut journal, &CatalogRecord::CatalogApplied)?;
+        append_catalog_record(&mut journal, &CatalogRecord::Complete)
+    })();
+    if let Err(error) = marker_result {
+        return Err(recover_after_failure(conn, directory, &manifest, error));
+    }
+    Ok(id)
+}
+
+fn recover_after_failure(
+    conn: &mut Connection,
+    journal_dir: &Path,
+    manifest: &Path,
+    original: Error,
+) -> Error {
+    match recover_catalog_manifest(conn, journal_dir, manifest) {
+        Ok(()) => original,
+        Err(recovery) => Error::Conflict(format!(
+            "operation failed: {original}; automatic recovery also failed: {recovery}"
+        )),
+    }
+}
+
+fn recover_catalog_manifest(
+    conn: &mut Connection,
+    journal_dir: &Path,
+    manifest: &Path,
+) -> Result<(), Error> {
+    let state = catalog_manifest_state(manifest)?;
+    if state.complete || state.recovered {
+        return Ok(());
+    }
+    let header = state
+        .header
+        .expect("validated catalog journal has a header");
+    let file_name = manifest
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| Error::InvalidJournal("invalid catalog journal filename".into()))?;
+    let file_id = file_name
+        .strip_suffix(".catalog.jsonl")
+        .ok_or_else(|| Error::InvalidJournal("invalid catalog journal filename".into()))?;
+    if Uuid::parse_str(file_id).is_err() || header.id != file_id {
+        return Err(Error::InvalidJournal(
+            "catalog journal identity mismatch".into(),
+        ));
+    }
+    let root = registered_catalog_root(conn, &header.source_id, &header.root)?;
+    let (db_path, hash, size, status) = current_catalog_row(conn, &header.source_id, &header.uid)?;
+    if status != "active"
+        || hash != header.sha256
+        || size != header.size
+        || (db_path != normalized_rel(&header.from) && db_path != normalized_rel(&header.to))
+    {
+        return Err(Error::Conflict(
+            "catalog row conflicts with pending recovery record".into(),
+        ));
+    }
+    let (_, filesystem_journal) = catalog_paths(journal_dir, file_id);
+    match fs::symlink_metadata(&filesystem_journal) {
+        Ok(metadata) if is_reparse(&metadata) || !metadata.is_file() => {
+            return Err(Error::Unsafe(
+                "filesystem journal is not a regular file".into(),
+            ));
+        }
+        Ok(_) => rollback(&root, &filesystem_journal)?,
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && db_path == normalized_rel(&header.from) => {}
+        Err(error) => return Err(Error::Io(error)),
+    }
+    let restored = checked_path(&root, &header.from, false)?;
+    let restored_fingerprint = file_fingerprint(&restored)?;
+    if restored_fingerprint.sha256 != header.sha256 || restored_fingerprint.size != header.size {
+        return Err(Error::Conflict(
+            "recovered source does not match catalog UID".into(),
+        ));
+    }
+    let target = checked_path(&root, &header.to, true)?;
+    if exists_no_follow(&target)? {
+        return Err(Error::Conflict(
+            "destination remains after filesystem recovery".into(),
+        ));
+    }
+    if db_path == normalized_rel(&header.to) {
+        update_catalog_path(conn, &header, &header.to, &header.from, true)?;
+    }
+    let mut journal = OpenOptions::new().append(true).open(manifest)?;
+    append_catalog_record(&mut journal, &CatalogRecord::Recovered)?;
+    Ok(())
+}
+
+/// Reconcile all unfinished catalog-aware operations before any source scan.
+pub fn recover_catalog_moves(
+    conn: &mut Connection,
+    journal_dir: impl AsRef<Path>,
+) -> Result<usize, Error> {
+    let directory = journal_dir.as_ref();
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(Error::Io(error)),
+    };
+    let mut manifests = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let Some(file_name) = path.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        let Some(stem) = file_name.strip_suffix(".catalog.jsonl") else {
+            continue;
+        };
+        if Uuid::parse_str(stem).is_err() {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(&path)?;
+        if is_reparse(&metadata) || !metadata.is_file() {
+            return Err(Error::Unsafe(
+                "catalog journal is not a regular file".into(),
+            ));
+        }
+        manifests.push(path);
+    }
+    manifests.sort();
+    let mut recovered = 0;
+    for manifest in manifests {
+        let state = catalog_manifest_state(&manifest)?;
+        if !state.complete && !state.recovered {
+            recover_catalog_manifest(conn, directory, &manifest)?;
+            recovered += 1;
+        }
+    }
+    Ok(recovered)
+}
+
+/// Undo one completed catalog move as a new journaled, single-UID move.
+pub fn undo_catalog_move(
+    conn: &mut Connection,
+    root: impl AsRef<Path>,
+    journal_dir: impl AsRef<Path>,
+    journal_id: &str,
+) -> Result<String, Error> {
+    let parsed = Uuid::parse_str(journal_id)
+        .map_err(|_| Error::InvalidJournal("invalid catalog journal ID".into()))?;
+    let id = parsed.to_string();
+    let directory = journal_dir.as_ref();
+    let (manifest, _) = catalog_paths(directory, &id);
+    let state = catalog_manifest_state(&manifest)?;
+    if !state.complete || state.recovered {
+        return Err(Error::Conflict(
+            "only a completed, unrecovered catalog move can be undone".into(),
+        ));
+    }
+    let header = state
+        .header
+        .expect("validated catalog journal has a header");
+    let canonical = registered_catalog_root(conn, &header.source_id, root.as_ref())?;
+    if canonical != header.root {
+        return Err(Error::Unsafe(
+            "selected root does not match the journal source".into(),
+        ));
+    }
+    catalog_move(
+        conn,
+        canonical,
+        &header.source_id,
+        &header.uid,
+        &header.to,
+        &header.from,
+        directory,
+    )
 }
 
 #[cfg(test)]

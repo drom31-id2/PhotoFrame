@@ -1525,6 +1525,290 @@ mod tests {
     }
 
     #[test]
+    fn catalog_move_and_undo_preserve_selected_duplicate_uid_and_associations_after_reopen() {
+        let temp_root = std::env::var_os("PFS_TEST_TEMP_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let d = tempfile::tempdir_in(temp_root).unwrap();
+        let root = d.path().join("registered-test-source");
+        let previews = d.path().join("previews");
+        let journal_dir = d.path().join("organization-journals");
+        let database = d.path().join("test-catalog.sqlite3");
+        std::fs::create_dir(&root).unwrap();
+        image::RgbImage::from_pixel(12, 8, image::Rgb([31, 80, 144]))
+            .save(root.join("first.png"))
+            .unwrap();
+        std::fs::copy(root.join("first.png"), root.join("second.png")).unwrap();
+
+        let mut conn = Connection::open(&database).unwrap();
+        init(&conn).unwrap();
+        let (source_id, count) = scan_additional_source(&mut conn, &root).unwrap();
+        assert_eq!(count, 2);
+        generate_media_for_source(&conn, &source_id, &root, &previews).unwrap();
+        let rows = {
+            let mut statement = conn
+                .prepare("SELECT uid,rel_path,sha256,size FROM photos WHERE source_id=?1 AND status='active' ORDER BY rel_path")
+                .unwrap();
+            statement
+                .query_map([&source_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, u64>(3)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].2, rows[1].2);
+        assert_ne!(rows[0].0, rows[1].0);
+        let selected_uid = rows[0].0.clone();
+        let untouched_uid = rows[1].0.clone();
+        let selected_hash = rows[0].2.clone();
+        let selected_size = rows[0].3;
+        let album_id = create_album(&conn, "Synthetic selection").unwrap();
+        assert!(add_album_photo(&conn, &album_id, &selected_uid, 0).unwrap());
+        conn.execute("UPDATE photos SET favorite=1 WHERE uid=?1", [&selected_uid])
+            .unwrap();
+        let preview_before: String = conn
+            .query_row(
+                "SELECT preview_sha256 FROM photo_media WHERE uid=?1 AND source_sha256=?2",
+                params![selected_uid, selected_hash],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let revision_before = revision(&conn).unwrap();
+
+        let apply_id = organization::catalog_move(
+            &mut conn,
+            &root,
+            &source_id,
+            &selected_uid,
+            "first.png",
+            "organized/renamed.png",
+            &journal_dir,
+        )
+        .unwrap();
+        let moved: (String, String, u64, i64, String, String) = conn
+            .query_row(
+                "SELECT rel_path,sha256,size,favorite,name,source_id FROM photos WHERE uid=?1",
+                [&selected_uid],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(moved.0, "organized/renamed.png");
+        assert_eq!(moved.1, selected_hash);
+        assert_eq!(moved.2, selected_size);
+        assert_eq!(moved.3, 1);
+        assert_eq!(moved.4, "renamed.png");
+        assert_eq!(moved.5, source_id);
+        assert_eq!(
+            album_photo_ids(&conn, &album_id, 0, 10).unwrap(),
+            vec![selected_uid.clone()]
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT preview_sha256 FROM photo_media WHERE uid=?1",
+                [&selected_uid],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            preview_before
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT rel_path FROM photos WHERE uid=?1",
+                [&untouched_uid],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            "second.png"
+        );
+        assert!(revision(&conn).unwrap() > revision_before);
+
+        organization::undo_catalog_move(&mut conn, &root, &journal_dir, &apply_id).unwrap();
+        let undone_path: String = conn
+            .query_row(
+                "SELECT rel_path FROM photos WHERE uid=?1",
+                [&selected_uid],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(undone_path, "first.png");
+        assert!(root.join("first.png").is_file());
+        assert!(!root.join("organized/renamed.png").exists());
+        assert_eq!(
+            album_photo_ids(&conn, &album_id, 0, 10).unwrap(),
+            vec![selected_uid.clone()]
+        );
+        drop(conn);
+
+        let mut reopened = Connection::open(&database).unwrap();
+        init(&reopened).unwrap();
+        assert_eq!(
+            scan_registered_root(&mut reopened, &source_id, &root).unwrap(),
+            2
+        );
+        generate_media_for_source(&reopened, &source_id, &root, &previews).unwrap();
+        let final_rows: Vec<(String, String, String, i64)> = {
+            let mut statement = reopened
+                .prepare("SELECT uid,rel_path,sha256,favorite FROM photos WHERE source_id=?1 AND status='active' ORDER BY rel_path")
+                .unwrap();
+            statement
+                .query_map([&source_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(final_rows.len(), 2);
+        assert_eq!(final_rows[0].0, selected_uid);
+        assert_eq!(final_rows[0].1, "first.png");
+        assert_eq!(final_rows[0].2, selected_hash);
+        assert_eq!(final_rows[0].3, 1);
+        assert_eq!(final_rows[1].0, untouched_uid);
+        assert_eq!(final_rows[1].1, "second.png");
+        assert_eq!(final_rows[1].2, selected_hash);
+        assert_eq!(
+            album_photo_ids(&reopened, &album_id, 0, 10).unwrap(),
+            vec![selected_uid]
+        );
+        let media_count: i64 = reopened
+            .query_row(
+                "SELECT count(*) FROM photo_media WHERE uid IN (?1,?2)",
+                params![final_rows[0].0, final_rows[1].0],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(media_count, 2);
+    }
+
+    #[test]
+    fn startup_recovery_reverts_a_move_committed_before_catalog_journal_completion() {
+        let temp_root = std::env::var_os("PFS_TEST_TEMP_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let d = tempfile::tempdir_in(temp_root).unwrap();
+        let root = d.path().join("registered-test-source");
+        let journal_dir = d.path().join("organization-journals");
+        let database = d.path().join("recovery-catalog.sqlite3");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("one.png"), b"recovery synthetic photo").unwrap();
+        std::fs::create_dir_all(&journal_dir).unwrap();
+        let mut conn = Connection::open(&database).unwrap();
+        init(&conn).unwrap();
+        let (source_id, _) = scan_additional_source(&mut conn, &root).unwrap();
+        let (uid, sha256, size): (String, String, u64) = conn
+            .query_row(
+                "SELECT uid,sha256,size FROM photos WHERE source_id=?1 AND rel_path='one.png'",
+                [&source_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        let id = Uuid::new_v4().to_string();
+        let manifest = journal_dir.join(format!("{id}.catalog.jsonl"));
+        let filesystem_journal = journal_dir.join(format!("{id}.fs.jsonl"));
+        let header = serde_json::json!({
+            "record": "Header",
+            "value": {"header": {
+                "id": id,
+                "root": root.canonicalize().unwrap(),
+                "source_id": source_id,
+                "uid": uid,
+                "from": "one.png",
+                "to": "folder/renamed.png",
+                "sha256": sha256,
+                "size": size
+            }}
+        });
+        let mut manifest_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&manifest)
+            .unwrap();
+        std::io::Write::write_all(
+            &mut manifest_file,
+            format!("{}\n", serde_json::to_string(&header).unwrap()).as_bytes(),
+        )
+        .unwrap();
+        manifest_file.sync_all().unwrap();
+        organization::apply(
+            &root,
+            &organization::Plan {
+                moves: vec![organization::Move {
+                    from: "one.png".into(),
+                    to: "folder/renamed.png".into(),
+                }],
+            },
+            &organization::Options {
+                allow_writes: true,
+                journal: Some(filesystem_journal),
+            },
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE photos SET rel_path='folder/renamed.png',name='renamed.png' WHERE uid=?1",
+            [&uid],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='revision'",
+            [],
+        )
+        .unwrap();
+        drop(conn); // Симуляция перезапуска между commit SQLite и завершением manifest.
+
+        let mut reopened = Connection::open(&database).unwrap();
+        init(&reopened).unwrap();
+        assert_eq!(
+            organization::recover_catalog_moves(&mut reopened, &journal_dir).unwrap(),
+            1
+        );
+        assert_eq!(
+            organization::recover_catalog_moves(&mut reopened, &journal_dir).unwrap(),
+            0
+        );
+        assert!(root.join("one.png").is_file());
+        assert!(!root.join("folder/renamed.png").exists());
+        let restored: (String, String) = reopened
+            .query_row(
+                "SELECT rel_path,name FROM photos WHERE uid=?1",
+                [&uid],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(restored, ("one.png".into(), "one.png".into()));
+        assert_eq!(
+            scan_registered_root(&mut reopened, &source_id, &root).unwrap(),
+            1
+        );
+        assert_eq!(
+            reopened
+                .query_row(
+                    "SELECT uid FROM photos WHERE rel_path='one.png' AND status='active'",
+                    [],
+                    |row| row.get::<_, String>(0)
+                )
+                .unwrap(),
+            uid
+        );
+    }
+
+    #[test]
     fn unique_rename_preserves_photo_uid() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().join("photos");

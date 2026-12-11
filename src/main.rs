@@ -822,6 +822,8 @@ fn initialize_state(
     catalog_lock.try_lock()?;
     let mut db = Connection::open(data_dir.join("catalog.sqlite3"))?;
     init(&db)?;
+    // Finish or roll back journaled catalog/file operations before scans can reconcile paths.
+    organization::recover_catalog_moves(&mut db, data_dir.join("organization-journals"))?;
     db.execute(
         "INSERT OR IGNORE INTO meta(key,value) VALUES('lan_enabled','0')",
         [],
