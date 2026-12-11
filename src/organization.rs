@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
 };
 use uuid::Uuid;
@@ -127,6 +127,19 @@ pub fn apply(root: impl AsRef<Path>, plan: &Plan, options: &Options) -> Result<(
     }
     let root = canonical_root(root.as_ref())?;
     let _root_lock = acquire_root_lock(&root)?;
+    apply_under_lock(root, plan, options, None)
+}
+
+/// Caller holds the root lock for the entire operation.
+fn apply_under_lock(
+    root: PathBuf,
+    plan: &Plan,
+    options: &Options,
+    expected_source: Option<&Fingerprint>,
+) -> Result<(), Error> {
+    if !options.allow_writes {
+        return Err(Error::WritesDisabled);
+    }
     preview(&root, plan)?;
     let jp = options
         .journal
@@ -141,6 +154,9 @@ pub fn apply(root: impl AsRef<Path>, plan: &Plan, options: &Options) -> Result<(
     for m in &plan.moves {
         let src = checked_path(&root, &m.from, false)?;
         let fingerprint = file_fingerprint(&src)?;
+        if expected_source.is_some_and(|expected| expected != &fingerprint) {
+            return Err(Error::Conflict("source identity changed after catalog validation".into()));
+        }
         append(
             &mut journal,
             &Record::Intent {
@@ -191,6 +207,11 @@ pub fn rollback(
 ) -> Result<(), Error> {
     let root = canonical_root(expected_root.as_ref())?;
     let _root_lock = acquire_root_lock(&root)?;
+    rollback_under_lock(root, journal_path.as_ref())
+}
+
+/// Caller holds the root lock, including subsequent catalog reconciliation.
+fn rollback_under_lock(root: PathBuf, journal_path: &Path) -> Result<(), Error> {
     let mut data = Vec::new();
     File::open(journal_path)?.read_to_end(&mut data)?;
     let complete = data.ends_with(b"\n");
@@ -569,6 +590,7 @@ struct CatalogJournalState {
     applied: bool,
     complete: bool,
     recovered: bool,
+    valid_len: u64,
 }
 
 fn append_catalog_record(file: &mut File, record: &CatalogRecord) -> Result<(), Error> {
@@ -586,7 +608,11 @@ fn catalog_manifest_state(path: &Path) -> Result<CatalogJournalState, Error> {
     if !bytes.ends_with(b"\n") {
         lines.pop(); // An interrupted final append is not a committed state transition.
     }
-    let mut state = CatalogJournalState::default();
+    let mut state = CatalogJournalState {
+        valid_len: bytes.iter().rposition(|byte| *byte == b'\n')
+            .map_or(0, |index| (index + 1) as u64),
+        ..Default::default()
+    };
     for (index, line) in lines
         .into_iter()
         .filter(|line| !line.is_empty())
@@ -737,6 +763,8 @@ pub fn catalog_move(
     journal_dir: impl AsRef<Path>,
 ) -> Result<String, Error> {
     let root = registered_catalog_root(conn, source_id, root.as_ref())?;
+    // Hold the same root lock across file changes, SQLite and completion markers.
+    let _root_lock = acquire_root_lock(&root)?;
     let from = from.as_ref();
     let to = to.as_ref();
     let (indexed_path, sha256, size, status) = current_catalog_row(conn, source_id, uid)?;
@@ -792,30 +820,31 @@ pub fn catalog_move(
     )?;
     drop(journal);
 
-    if let Err(error) = apply(
-        &root,
+    if let Err(error) = apply_under_lock(
+        root.clone(),
         &plan,
         &Options {
             allow_writes: true,
             journal: Some(filesystem_journal),
         },
+        Some(&fingerprint),
     ) {
-        return Err(recover_after_failure(conn, directory, &manifest, error));
+        return Err(recover_after_failure(conn, directory, &manifest, error, &root));
     }
     let destination = match checked_path(&root, to, false) {
         Ok(path) => path,
-        Err(error) => return Err(recover_after_failure(conn, directory, &manifest, error)),
+        Err(error) => return Err(recover_after_failure(conn, directory, &manifest, error, &root)),
     };
     let destination_fingerprint = match file_fingerprint(&destination) {
         Ok(value) => value,
-        Err(error) => return Err(recover_after_failure(conn, directory, &manifest, error)),
+        Err(error) => return Err(recover_after_failure(conn, directory, &manifest, error, &root)),
     };
     if destination_fingerprint != fingerprint {
         let error = Error::Conflict("destination identity changed before catalog update".into());
-        return Err(recover_after_failure(conn, directory, &manifest, error));
+        return Err(recover_after_failure(conn, directory, &manifest, error, &root));
     }
     if let Err(error) = update_catalog_path(conn, &header, from, to, true) {
-        return Err(recover_after_failure(conn, directory, &manifest, error));
+        return Err(recover_after_failure(conn, directory, &manifest, error, &root));
     }
     let marker_result = (|| {
         let mut journal = OpenOptions::new().append(true).open(&manifest)?;
@@ -823,7 +852,7 @@ pub fn catalog_move(
         append_catalog_record(&mut journal, &CatalogRecord::Complete)
     })();
     if let Err(error) = marker_result {
-        return Err(recover_after_failure(conn, directory, &manifest, error));
+        return Err(recover_after_failure(conn, directory, &manifest, error, &root));
     }
     Ok(id)
 }
@@ -833,8 +862,10 @@ fn recover_after_failure(
     journal_dir: &Path,
     manifest: &Path,
     original: Error,
+    root: &Path,
 ) -> Error {
-    match recover_catalog_manifest(conn, journal_dir, manifest) {
+    // catalog_move retains the root lock while handling errors.
+    match recover_catalog_manifest_under_lock(conn, journal_dir, manifest, root) {
         Ok(()) => original,
         Err(recovery) => Error::Conflict(format!(
             "operation failed: {original}; automatic recovery also failed: {recovery}"
@@ -846,6 +877,22 @@ fn recover_catalog_manifest(
     conn: &mut Connection,
     journal_dir: &Path,
     manifest: &Path,
+) -> Result<(), Error> {
+    let initial = catalog_manifest_state(manifest)?;
+    if initial.complete || initial.recovered {
+        return Ok(());
+    }
+    let header = initial.header.ok_or_else(|| Error::InvalidJournal("missing header".into()))?;
+    let root = registered_catalog_root(conn, &header.source_id, &header.root)?;
+    let _root_lock = acquire_root_lock(&root)?;
+    recover_catalog_manifest_under_lock(conn, journal_dir, manifest, &root)
+}
+
+fn recover_catalog_manifest_under_lock(
+    conn: &mut Connection,
+    journal_dir: &Path,
+    manifest: &Path,
+    locked_root: &Path,
 ) -> Result<(), Error> {
     let state = catalog_manifest_state(manifest)?;
     if state.complete || state.recovered {
@@ -867,6 +914,9 @@ fn recover_catalog_manifest(
         ));
     }
     let root = registered_catalog_root(conn, &header.source_id, &header.root)?;
+    if locked_root != root.as_path() {
+        return Err(Error::Conflict("journal root changed during recovery".into()));
+    }
     let (db_path, hash, size, status) = current_catalog_row(conn, &header.source_id, &header.uid)?;
     if status != "active"
         || hash != header.sha256
@@ -884,7 +934,7 @@ fn recover_catalog_manifest(
                 "filesystem journal is not a regular file".into(),
             ));
         }
-        Ok(_) => rollback(&root, &filesystem_journal)?,
+        Ok(_) => rollback_under_lock(root.clone(), &filesystem_journal)?,
         Err(error)
             if error.kind() == io::ErrorKind::NotFound
                 && db_path == normalized_rel(&header.from) => {}
@@ -906,7 +956,12 @@ fn recover_catalog_manifest(
     if db_path == normalized_rel(&header.to) {
         update_catalog_path(conn, &header, &header.to, &header.from, true)?;
     }
-    let mut journal = OpenOptions::new().append(true).open(manifest)?;
+    // Discard only the uncommitted, unterminated tail before appending recovery.
+    // Otherwise a second startup would try to parse the torn JSON plus Recovered.
+    let mut journal = OpenOptions::new().read(true).write(true).open(manifest)?;
+    journal.set_len(state.valid_len)?;
+    journal.seek(SeekFrom::End(0))?;
+    journal.sync_all()?;
     append_catalog_record(&mut journal, &CatalogRecord::Recovered)?;
     Ok(())
 }
