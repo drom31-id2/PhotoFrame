@@ -1485,7 +1485,8 @@ fn catalog_desk_backup(state: tauri::State<'_, AppState>) -> Result<String, Stri
         return Err("Копия не прошла проверку; не используйте её.".into());
     }
     drop(copy);
-    File::open(&copy_path).map_err(|e| e.to_string())?.sync_all().map_err(|e| e.to_string())?;
+    OpenOptions::new().read(true).write(true).open(&copy_path)
+        .map_err(|e| e.to_string())?.sync_all().map_err(|e| e.to_string())?;
     let manifest = serde_json::json!({
         "kind": "catalog-only-synthetic-backup",
         "source": root,
