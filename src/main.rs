@@ -79,7 +79,8 @@ struct AppState {
     pairing_token: Arc<RwLock<Option<String>>>,
     _catalog_lock: Arc<File>,
     desk_test_root: Option<PathBuf>,
-    desk_test_history: Arc<Mutex<Vec<String>>>,
+    desk_test_hashes: Option<Vec<String>>,
+    desk_test_id: Option<Uuid>,
 }
 
 fn publish_scan_progress(state: &AppState, progress: ScanProgress) {
@@ -811,9 +812,65 @@ fn configured_lan_enabled() -> Result<bool, Box<dyn std::error::Error>> {
 
 /// A dedicated launch mode creates both roots from scratch. It never opens an
 /// existing production catalog or accepts an existing photo folder for writes.
+#[derive(Serialize, Deserialize)]
+struct DeskTestMarker {
+    id: Uuid,
+    source: PathBuf,
+    hashes: Vec<String>,
+}
+
 struct DeskTest {
     source: PathBuf,
     data: PathBuf,
+    id: Uuid,
+    hashes: Vec<String>,
+    resuming: bool,
+}
+
+fn desk_regular_path(path: &Path, directory: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    let reparse = metadata.file_type().is_symlink();
+    #[cfg(windows)]
+    let reparse = {
+        use std::os::windows::fs::MetadataExt;
+        reparse || metadata.file_attributes() & 0x400 != 0
+    };
+    if reparse || (directory && !metadata.is_dir()) || (!directory && !metadata.is_file()) {
+        return Err("Небезопасный путь тестовой сессии.".into());
+    }
+    Ok(())
+}
+
+fn resume_desk_test(id: Uuid) -> Result<DeskTest, Box<dyn std::error::Error>> {
+    let temp = std::env::temp_dir().canonicalize()?;
+    let data = temp.join(format!("PhotoFrame-DeskData-{id}"));
+    desk_regular_path(&data, true)?;
+    let data = data.canonicalize()?;
+    if data.parent() != Some(temp.as_path()) { return Err("Некорректная папка тестовых данных.".into()); }
+    let path = data.join("desk-session.json");
+    desk_regular_path(&path, false)?;
+    if std::fs::metadata(&path)?.len() > 16384 { return Err("Некорректная сессия.".into()); }
+    let marker: DeskTestMarker = serde_json::from_reader(File::open(path)?)?;
+    if marker.id != id || marker.hashes.len() != 5
+        || marker.hashes.iter().any(|hash| hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err("Недействительная синтетическая сессия.".into());
+    }
+    desk_regular_path(&marker.source, true)?;
+    let source = marker.source.canonicalize()?;
+    if source != marker.source || source.file_name().and_then(|name| name.to_str()) != Some(format!("PhotoFrame-DeskTest-{id}").as_str()) {
+        return Err("Источник не является ранее созданной тестовой папкой.".into());
+    }
+    desk_regular_path(&data.join("catalog.sqlite3"), false)?;
+    let mut hashes = marker.hashes;
+    hashes.sort();
+    Ok(DeskTest { source, data, id, hashes, resuming: true })
+}
+
+fn desk_fixture_catalog_matches(db: &Connection, expected: &[String]) -> rusqlite::Result<bool> {
+    let mut stmt = db.prepare("SELECT sha256 FROM photos WHERE status='active' ORDER BY sha256")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let actual = rows.collect::<Result<Vec<_>, _>>()?;
+    Ok(actual == expected)
 }
 
 fn prepare_desk_test(base: &Path) -> Result<DeskTest, Box<dyn std::error::Error>> {
@@ -846,7 +903,19 @@ fn prepare_desk_test(base: &Path) -> Result<DeskTest, Box<dyn std::error::Error>
         .save(source.join("04.png"))?;
     image::RgbImage::from_fn(540, 800, |x,y| image::Rgb([180, (x % 255) as u8, (y % 255) as u8]))
         .save(source.join("05.png"))?;
-    Ok(DeskTest { source: source.canonicalize()?, data: data.canonicalize()? })
+    use sha2::{Digest, Sha256};
+    let source = source.canonicalize()?;
+    let data = data.canonicalize()?;
+    let mut hashes = Vec::new();
+    for index in 1..=5 {
+        hashes.push(format!("{:x}", Sha256::digest(std::fs::read(source.join(format!("{index:02}.png")))?)));
+    }
+    hashes.sort();
+    let marker = DeskTestMarker { id, source: source.clone(), hashes: hashes.clone() };
+    let mut marker_file = OpenOptions::new().create_new(true).write(true).open(data.join("desk-session.json"))?;
+    serde_json::to_writer(&mut marker_file, &marker)?;
+    marker_file.sync_all()?;
+    Ok(DeskTest { source, data, id, hashes, resuming: false })
 }
 
 fn initialize_state(
@@ -868,6 +937,13 @@ fn initialize_state(
     catalog_lock.try_lock()?;
     let mut db = Connection::open(data_dir.join("catalog.sqlite3"))?;
     init(&db)?;
+    if let Some(test) = desk_test.filter(|test| test.resuming) {
+        let roots = registered_source_roots(&db)?;
+        if roots.len() != 1 || roots[0].canonical_root != test.source || roots[0].status != "active"
+            || !desk_fixture_catalog_matches(&db, &test.hashes)? {
+            return Err("Сессия не соответствует синтетическому каталогу.".into());
+        }
+    }
     // Finish or roll back journaled catalog/file operations before scans can reconcile paths.
     organization::recover_catalog_moves(&mut db, data_dir.join("organization-journals"))?;
     db.execute(
@@ -950,6 +1026,9 @@ fn initialize_state(
     } else {
         false
     };
+    let scan_ok = if let Some(test) = desk_test {
+        scan_ok && desk_fixture_catalog_matches(&db, &test.hashes)?
+    } else { scan_ok };
     Ok(AppState {
         db: Arc::new(Mutex::new(db)),
         root: Arc::new(RwLock::new(configured_root)),
@@ -962,7 +1041,8 @@ fn initialize_state(
         pairing_token: Arc::new(RwLock::new(lan_enabled.then(generate_pairing_token))),
         _catalog_lock: Arc::new(catalog_lock),
         desk_test_root: desk_test.map(|test| test.source.clone()),
-        desk_test_history: Arc::new(Mutex::new(Vec::new())),
+        desk_test_hashes: desk_test.map(|test| test.hashes.clone()),
+        desk_test_id: desk_test.map(|test| test.id),
     })
 }
 
@@ -1344,6 +1424,10 @@ fn desk_test_catalog_root(state: &AppState, db: &Connection) -> Result<(PathBuf,
     if roots.len() != 1 || roots[0].status != "active" || roots[0].canonical_root != *root {
         return Err("Источник не принадлежит синтетической медиатеке.".into());
     }
+    let hashes = state.desk_test_hashes.as_deref().ok_or("Нет списка тестовых файлов.")?;
+    if !desk_fixture_catalog_matches(db, hashes).map_err(|e| e.to_string())? {
+        return Err("В тестовой медиатеке появились другие файлы; запись отключена.".into());
+    }
     Ok((root.clone(), roots[0].root_id.clone()))
 }
 
@@ -1427,7 +1511,8 @@ fn catalog_desk_move(
     if photoframe_sync::revision(&db).map_err(|e| e.to_string())? != revision {
         return Err("Каталог изменился после предпросмотра. Повторите подтверждение.".into());
     }
-    let mut history = state.desk_test_history.lock().map_err(|_| "history lock poisoned".to_string())?;
+    organization::desk_undo_stack(&root, &state.data_dir.join("organization-journals"))
+        .map_err(|e| e.to_string())?;
     state.scan_ok.store(false, Ordering::Release);
     let mut completed = Vec::new();
     for request in requests {
@@ -1436,7 +1521,6 @@ fn catalog_desk_move(
             Path::new(&request.from), Path::new(&request.to), &state.data_dir.join("organization-journals"),
         ) {
             Ok(id) => {
-                history.push(id.clone());
                 completed.push(DeskMoveOutcome { uid: request.uid, from: request.from, to: request.to, id });
             }
             Err(e) => {
@@ -1472,12 +1556,16 @@ fn catalog_metadata_save(state: tauri::State<'_, AppState>, revision: u64, edits
 }
 
 #[tauri::command]
-fn catalog_desk_history(state: tauri::State<'_, AppState>) -> Result<Vec<organization::DeskJournalEntry>, String> {
+fn catalog_desk_history(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
     // History remains readable even when file writes have stopped.
     let root = state.desk_test_root.as_ref().ok_or("Доступно только в тесте.")?;
-    let _db = state.db.lock().map_err(|_| "database lock poisoned".to_string())?;
-    organization::desk_journal_entries(root, &state.data_dir.join("organization-journals"))
-        .map_err(|e| e.to_string())
+    let db = state.db.lock().map_err(|_| "database lock poisoned".to_string())?;
+    let directory = state.data_dir.join("organization-journals");
+    let entries = organization::desk_journal_entries(root, &directory).map_err(|e| e.to_string())?;
+    let last = if desk_test_catalog_root(&state, &db).is_ok() {
+        organization::desk_undo_stack(root, &directory).ok().and_then(|mut rows| rows.pop())
+    } else { None };
+    Ok(serde_json::json!({ "entries": entries, "last": last, "session": state.desk_test_id }))
 }
 
 #[tauri::command]
@@ -1522,19 +1610,18 @@ fn catalog_desk_backup(state: tauri::State<'_, AppState>) -> Result<String, Stri
 
 #[tauri::command]
 fn catalog_desk_undo(state: tauri::State<'_, AppState>, journal_id: String) -> Result<(), String> {
-    let root = state.desk_test_root.as_ref()
-        .ok_or("Отмена файлов доступна только в изолированном тесте.")?;
     let mut db = state.db.lock().map_err(|_| "database lock poisoned".to_string())?;
-    let mut history = state.desk_test_history.lock().map_err(|_| "history lock poisoned".to_string())?;
-    if !state.scan_ok.load(Ordering::Acquire) || history.last() != Some(&journal_id) {
+    let (root, _) = desk_test_catalog_root(&state, &db)?;
+    let directory = state.data_dir.join("organization-journals");
+    let history = organization::desk_undo_stack(&root, &directory).map_err(|e| e.to_string())?;
+    if history.last().map(|row| row.id.as_str()) != Some(journal_id.as_str()) {
         return Err("Можно отменить только последнее подтверждённое перемещение.".into());
     }
     state.scan_ok.store(false, Ordering::Release);
     match organization::undo_catalog_move_for_desk_test(
-        &mut db, root, &state.data_dir.join("organization-journals"), &journal_id,
+        &mut db, &root, &directory, &journal_id,
     ) {
         Ok(_) => {
-            history.pop();
             state.scan_ok.store(true, Ordering::Release);
             Ok(())
         }
@@ -1942,6 +2029,11 @@ fn run(trace: StartupTrace) -> Result<(), Box<dyn std::error::Error>> {
         let test = prepare_desk_test(Path::new(&base))?;
         trace.record("desk.test", &format!("Синтетический источник: {}; служебные данные: {}",
             test.source.display(), test.data.display()));
+        Some(test)
+    } else if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--catalog-desk-resume")) {
+        let raw = std::env::args().nth(2).ok_or("Укажите UUID тестовой сессии.")?;
+        let test = resume_desk_test(Uuid::parse_str(&raw)?)?;
+        trace.record("desk.resume", &format!("Возобновление синтетической сессии {}", test.id));
         Some(test)
     } else { None };
     let headless = desk_test.is_none() && std::env::var_os("PFS_HEADLESS").is_some();

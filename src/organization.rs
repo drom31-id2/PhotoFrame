@@ -635,6 +635,10 @@ struct CatalogHeader {
     to: PathBuf,
     sha256: String,
     size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    desk_sequence: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    undo_of: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1006,7 +1010,12 @@ pub fn catalog_move(
     journal_dir: impl AsRef<Path>,
 ) -> Result<String, Error> {
     catalog_move_impl(conn, root.as_ref(), source_id, uid, from.as_ref(), to.as_ref(),
-        journal_dir.as_ref(), cfg!(test))
+        journal_dir.as_ref(), cfg!(test), None)
+}
+
+enum DeskAction {
+    Forward,
+    Undo(String),
 }
 
 /// Only the desktop synthetic acceptance session may call this entry point.
@@ -1015,12 +1024,13 @@ pub fn catalog_move_for_desk_test(
     conn: &mut Connection, root: &Path, source_id: &str, uid: &str,
     from: &Path, to: &Path, journal_dir: &Path,
 ) -> Result<String, Error> {
-    catalog_move_impl(conn, root, source_id, uid, from, to, journal_dir, true)
+    catalog_move_impl(conn, root, source_id, uid, from, to, journal_dir, true, Some(DeskAction::Forward))
 }
 
 fn catalog_move_impl(
     conn: &mut Connection, root: &Path, source_id: &str, uid: &str,
     from: &Path, to: &Path, journal_dir: &Path, allow_exfat: bool,
+    desk_action: Option<DeskAction>,
 ) -> Result<String, Error> {
     let root = registered_catalog_root(conn, source_id, root)?;
     // Hold the same root lock across file changes, SQLite and completion markers.
@@ -1069,6 +1079,16 @@ fn catalog_move_impl(
     fs::create_dir_all(directory)?;
     let id = Uuid::new_v4().to_string();
     let (manifest, filesystem_journal) = catalog_paths(directory, &id);
+    // Reserve a durable monotonically increasing order before any file change.
+    // Gaps from failed operations are harmless; no timestamp inference is used.
+    let desk_sequence = if desk_action.is_some() {
+        conn.execute("INSERT INTO meta(key,value) VALUES('desk_operation_order','1') ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1", [])?;
+        let order = crate::meta(conn, "desk_operation_order")?.parse::<u64>()
+            .map_err(|_| Error::InvalidJournal("invalid desk sequence".into()))?;
+        if order == 0 { return Err(Error::InvalidJournal("invalid desk sequence".into())); }
+        Some(order)
+    } else { None };
+    let undo_of = match desk_action { Some(DeskAction::Undo(id)) => Some(id), _ => None };
     let header = CatalogHeader {
         id: id.clone(),
         root: root.clone(),
@@ -1078,6 +1098,8 @@ fn catalog_move_impl(
         to: to.to_path_buf(),
         sha256,
         size,
+        desk_sequence,
+        undo_of,
     };
     let mut journal = OpenOptions::new()
         .write(true)
@@ -1368,6 +1390,8 @@ pub struct DeskJournalEntry {
     pub to: String,
     pub state: String,
     pub modified: u64,
+    pub sequence: Option<u64>,
+    pub undo_of: Option<String>,
 }
 
 /// Read actual persisted records, including reverse moves and incomplete states.
@@ -1400,10 +1424,37 @@ pub fn desk_journal_entries(root: &Path, directory: &Path) -> Result<Vec<DeskJou
         output.push(DeskJournalEntry {
             id: id.to_string(), uid: header.uid, from: normalized_rel(&header.from),
             to: normalized_rel(&header.to), state: status.into(), modified,
+            sequence: header.desk_sequence, undo_of: header.undo_of,
         });
     }
-    output.sort_by(|a,b| b.modified.cmp(&a.modified).then_with(|| a.id.cmp(&b.id)));
+    output.sort_by(|a,b| b.sequence.cmp(&a.sequence).then_with(|| b.modified.cmp(&a.modified)).then_with(|| a.id.cmp(&b.id)));
     Ok(output)
+}
+
+/// Restore only a proven LIFO chain, not a guessed list based on file mtimes.
+/// Incomplete, legacy or contradictory journals cannot authorize another undo.
+pub fn desk_undo_stack(root: &Path, directory: &Path) -> Result<Vec<DeskJournalEntry>, Error> {
+    let mut rows = desk_journal_entries(root, directory)?;
+    rows.sort_by_key(|row| row.sequence);
+    let mut seen = HashSet::new();
+    let mut stack: Vec<DeskJournalEntry> = Vec::new();
+    for row in rows {
+        let sequence = row.sequence.ok_or_else(|| Error::InvalidJournal("legacy desk journal has no order".into()))?;
+        if sequence == 0 || !seen.insert(sequence) || row.state == "pending" {
+            return Err(Error::InvalidJournal("incomplete or duplicate desk journal order".into()));
+        }
+        if row.state == "recovered" { continue; }
+        if let Some(original) = &row.undo_of {
+            let top = stack.last().ok_or_else(|| Error::InvalidJournal("undo without a prior move".into()))?;
+            if &top.id != original || top.uid != row.uid || top.from != row.to || top.to != row.from {
+                return Err(Error::InvalidJournal("contradictory undo relationship".into()));
+            }
+            stack.pop();
+        } else {
+            stack.push(row);
+        }
+    }
+    Ok(stack)
 }
 
 /// Undo one completed catalog move as a new journaled, single-UID move.
@@ -1413,18 +1464,22 @@ pub fn undo_catalog_move(
     journal_dir: impl AsRef<Path>,
     journal_id: &str,
 ) -> Result<String, Error> {
-    undo_catalog_move_impl(conn, root.as_ref(), journal_dir.as_ref(), journal_id, cfg!(test))
+    undo_catalog_move_impl(conn, root.as_ref(), journal_dir.as_ref(), journal_id, cfg!(test), false)
 }
 
 pub fn undo_catalog_move_for_desk_test(
     conn: &mut Connection, root: &Path, journal_dir: &Path, journal_id: &str,
 ) -> Result<String, Error> {
-    undo_catalog_move_impl(conn, root, journal_dir, journal_id, true)
+    let stack = desk_undo_stack(root, journal_dir)?;
+    if stack.last().map(|row| row.id.as_str()) != Some(journal_id) {
+        return Err(Error::Conflict("only the latest persisted move can be undone".into()));
+    }
+    undo_catalog_move_impl(conn, root, journal_dir, journal_id, true, true)
 }
 
 fn undo_catalog_move_impl(
     conn: &mut Connection, root: &Path, directory: &Path, journal_id: &str,
-    allow_exfat: bool,
+    allow_exfat: bool, desk: bool,
 ) -> Result<String, Error> {
     let parsed = Uuid::parse_str(journal_id)
         .map_err(|_| Error::InvalidJournal("invalid catalog journal ID".into()))?;
@@ -1454,6 +1509,7 @@ fn undo_catalog_move_impl(
         &header.from,
         directory,
         allow_exfat,
+        if desk { Some(DeskAction::Undo(id)) } else { None },
     )
 }
 
@@ -1669,6 +1725,7 @@ mod tests {
             id: id.clone(), root: root.clone(), source_id: source_id.clone(), uid: uid.clone(),
             from: "first.png".into(), to: "organized/longer-renamed.png".into(),
             sha256: fingerprint.sha256.clone(), size: fingerprint.size,
+            desk_sequence: None, undo_of: None,
         };
         {
             let _lock = acquire_root_lock(&root).unwrap();

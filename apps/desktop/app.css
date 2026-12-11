@@ -629,3 +629,7 @@ body[data-pf-palette="retro"] #viewer.pf-frame-mode .vw-body{background:#152626!
 .pf-metadata-dialog small{line-height:1.4;opacity:.78;}
 .pf-metadata-coordinates{display:grid;grid-template-columns:1fr 1fr;gap:12px;}
 .pf-metadata-edit{margin-top:12px;min-height:40px;border-radius:20px;padding:0 16px;border:1px solid #ffffff36;background:#ffffff18;color:inherit;font:inherit;}
+
+.pf-history-session{display:grid;gap:6px;margin-top:10px;overflow-wrap:anywhere;}
+.pf-history-session code{user-select:text;}
+.pf-physical-dialog .pf-physical-buttons{flex-wrap:wrap;}
