@@ -436,16 +436,40 @@ async fn add_album_photo_api(
     Ok(StatusCode::NO_CONTENT)
 }
 
-// First stage of tablet sorting: loopback-only, synthetic catalog only.
-// Do not expose through a reverse proxy until a separate authenticated
-// transport and capability boundary has been implemented.
-#[derive(Deserialize)]
+// PF18: synthetic loopback-only browser desk. Never expose via a proxy.
+type DeskHttpError = (StatusCode, String);
+fn desk_conflict() -> DeskHttpError {
+    (StatusCode::CONFLICT, "catalog or album changed; refresh".into())
+}
+fn desk_internal(_: rusqlite::Error) -> DeskHttpError {
+    (StatusCode::INTERNAL_SERVER_ERROR, "album transaction failed".into())
+}
+fn desk_guard(s: &AppState, remote: SocketAddr, headers: &HeaderMap, write: bool) -> Result<(), DeskHttpError> {
+    let host = format!("127.0.0.1:{}", s.api_port);
+    let origin = format!("http://{host}");
+    if s.lan_enabled || !is_loopback_peer(remote) || s.desk_test_id.is_none()
+        || headers.get(header::HOST).and_then(|v| v.to_str().ok()) != Some(host.as_str())
+        || (write && headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(origin.as_str()))
+    {
+        return Err((StatusCode::FORBIDDEN, "synthetic same-origin loopback session required".into()));
+    }
+    Ok(())
+}
+async fn desk_capabilities_api(
+    State(s): State<AppState>, ConnectInfo(remote): ConnectInfo<SocketAddr>, headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, DeskHttpError> {
+    desk_guard(&s, remote, &headers, false)?;
+    let db = s.db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock".into()))?;
+    desk_test_catalog_root(&s, &db).map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "synthetic source not validated".into()))?;
+    Ok(Json(serde_json::json!({"album_write":true,"session":s.desk_test_id})))
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct DeskAlbumItem {
     uid: String,
     sha256: String,
 }
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DeskAlbumBatch {
@@ -455,25 +479,73 @@ struct DeskAlbumBatch {
     album_id: String,
     items: Vec<DeskAlbumItem>,
 }
-
-async fn desk_album_batch_api(
-    State(s): State<AppState>,
-    ConnectInfo(remote): ConnectInfo<SocketAddr>,
-    Json(request): Json<DeskAlbumBatch>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    if s.lan_enabled || !is_loopback_peer(remote) || s.desk_test_id.is_none() {
-        return Err((StatusCode::FORBIDDEN, "synthetic loopback session required".into()));
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeskAlbumUndo {
+    library_id: String,
+    generation: String,
+    revision: u64,
+    receipt: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeskAlbumCreate {
+    library_id: String,
+    generation: String,
+    revision: u64,
+    name: String,
+}
+#[derive(Deserialize, Serialize)]
+struct DeskUndoReceipt {
+    receipt: String,
+    library_id: String,
+    generation: String,
+    revision: u64,
+    album_id: String,
+    added: Vec<DeskAlbumItem>,
+}
+// One ephemeral receipt per connection. Legacy desktop changes also invalidate it,
+// even when those APIs do not increment the catalog revision. No schema migration.
+fn desk_receipt_setup(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch("
+        CREATE TEMP TABLE IF NOT EXISTS desk_album_receipt (payload TEXT NOT NULL);
+        CREATE TEMP TRIGGER IF NOT EXISTS desk_receipt_insert AFTER INSERT ON main.album_items
+            BEGIN DELETE FROM desk_album_receipt; END;
+        CREATE TEMP TRIGGER IF NOT EXISTS desk_receipt_delete AFTER DELETE ON main.album_items
+            BEGIN DELETE FROM desk_album_receipt; END;
+        CREATE TEMP TRIGGER IF NOT EXISTS desk_receipt_update AFTER UPDATE ON main.album_items
+            BEGIN DELETE FROM desk_album_receipt; END;
+        CREATE TEMP TRIGGER IF NOT EXISTS desk_receipt_album_delete AFTER DELETE ON main.albums
+            BEGIN DELETE FROM desk_album_receipt; END;
+        CREATE TEMP TRIGGER IF NOT EXISTS desk_receipt_album_update AFTER UPDATE ON main.albums
+            BEGIN DELETE FROM desk_album_receipt; END;
+    ")
+}
+fn desk_identity(db: &Connection, library: &str, generation: &str, revision: u64) -> Result<(), DeskHttpError> {
+    if meta(db, "library_id").map_err(desk_internal)? != library
+        || meta(db, "generation").map_err(desk_internal)? != generation
+        || photoframe_sync::revision(db).map_err(desk_internal)? != revision {
+        return Err(desk_conflict());
     }
+    Ok(())
+}
+fn desk_next_revision(db: &Connection, revision: u64) -> Result<u64, DeskHttpError> {
+    let next = revision.checked_add(1).filter(|n| *n <= i64::MAX as u64).ok_or_else(desk_conflict)?;
+    db.execute("UPDATE meta SET value=?1 WHERE key='revision'", [next.to_string()]).map_err(desk_internal)?;
+    Ok(next)
+}
+async fn desk_album_batch_api(
+    State(s): State<AppState>, ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap, Json(request): Json<DeskAlbumBatch>,
+) -> Result<Json<serde_json::Value>, DeskHttpError> {
+    desk_guard(&s, remote, &headers, true)?;
     let mut db = s.db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock".into()))?;
     desk_test_catalog_root(&s, &db).map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "synthetic source not validated".into()))?;
     desk_album_batch(&mut db, request).map(Json)
 }
-
-fn desk_album_batch(db: &mut Connection, request: DeskAlbumBatch) -> Result<serde_json::Value, (StatusCode, String)> {
+fn desk_album_batch(db: &mut Connection, request: DeskAlbumBatch) -> Result<serde_json::Value, DeskHttpError> {
     let invalid = || (StatusCode::BAD_REQUEST, "invalid album batch".to_string());
-    let conflict = || (StatusCode::CONFLICT, "catalog or album changed; refresh".to_string());
-    let internal = |_| (StatusCode::INTERNAL_SERVER_ERROR, "album transaction failed".to_string());
-    if request.items.is_empty() || request.items.len() > 48 || request.album_id.len() > 128 {
+    if request.items.is_empty() || request.items.len() > 48 || request.album_id.is_empty() || request.album_id.len() > 128 {
         return Err(invalid());
     }
     let mut seen = std::collections::HashSet::new();
@@ -483,35 +555,91 @@ fn desk_album_batch(db: &mut Connection, request: DeskAlbumBatch) -> Result<serd
             return Err(invalid());
         }
     }
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
-    if meta(&tx, "library_id").map_err(internal)? != request.library_id ||
-        meta(&tx, "generation").map_err(internal)? != request.generation ||
-        photoframe_sync::revision(&tx).map_err(internal)? != request.revision {
-        return Err(conflict());
-    }
+    desk_receipt_setup(db).map_err(desk_internal)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(desk_internal)?;
+    desk_identity(&tx, &request.library_id, &request.generation, request.revision)?;
     let manual: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM albums WHERE album_id=?1 AND kind='manual')",
-        [&request.album_id], |r| r.get(0)).map_err(internal)?;
-    if !manual { return Err(conflict()); }
-    // Validate the entire group before inserting any membership.
+        [&request.album_id], |r| r.get(0)).map_err(desk_internal)?;
+    if !manual { return Err(desk_conflict()); }
     for item in &request.items {
         let valid: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM photos WHERE uid=?1 AND sha256=?2 AND status='active')",
-            rusqlite::params![item.uid,item.sha256], |r| r.get(0)).map_err(internal)?;
-        if !valid { return Err(conflict()); }
+            rusqlite::params![item.uid,item.sha256], |r| r.get(0)).map_err(desk_internal)?;
+        if !valid { return Err(desk_conflict()); }
     }
     let mut added = Vec::new();
     for item in &request.items {
-        if add_album_photo(&tx, &request.album_id, &item.uid, 0).map_err(internal)? {
-            added.push(item.uid.clone());
+        if add_album_photo(&tx, &request.album_id, &item.uid, 0).map_err(desk_internal)? {
+            added.push(DeskAlbumItem {uid:item.uid.clone(), sha256:item.sha256.clone()});
         }
     }
-    if !added.is_empty() {
-        let next = request.revision.checked_add(1).filter(|n| *n <= i64::MAX as u64).ok_or_else(conflict)?;
-        tx.execute("UPDATE meta SET value=?1 WHERE key='revision'", [next.to_string()]).map_err(internal)?;
-    }
-    let revision = photoframe_sync::revision(&tx).map_err(internal)?;
-    tx.commit().map_err(internal)?;
-    Ok(serde_json::json!({"revision":revision,"album_id":request.album_id,"added":added,
+    tx.execute("DELETE FROM temp.desk_album_receipt", []).map_err(desk_internal)?;
+    let revision = if added.is_empty() { request.revision } else { desk_next_revision(&tx, request.revision)? };
+    let receipt = if added.is_empty() { None } else {
+        let id = Uuid::new_v4().to_string();
+        let record = DeskUndoReceipt {receipt:id.clone(),library_id:request.library_id.clone(),
+            generation:request.generation.clone(),revision,album_id:request.album_id.clone(),added};
+        let payload = serde_json::to_string(&record).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR,"receipt serialization".into()))?;
+        tx.execute("INSERT INTO temp.desk_album_receipt(payload) VALUES(?1)", [payload]).map_err(desk_internal)?;
+        Some((id, record.added.into_iter().map(|i| i.uid).collect::<Vec<_>>()))
+    };
+    let (receipt, added) = match receipt {Some((id, ids)) => (Some(id),ids), None => (None,Vec::new())};
+    tx.commit().map_err(desk_internal)?;
+    Ok(serde_json::json!({"revision":revision,"album_id":request.album_id,"added":added,"receipt":receipt,
         "confirmed":request.items.iter().map(|i| &i.uid).collect::<Vec<_>>() }))
+}
+async fn desk_album_undo_api(
+    State(s): State<AppState>, ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap, Json(request): Json<DeskAlbumUndo>,
+) -> Result<Json<serde_json::Value>, DeskHttpError> {
+    desk_guard(&s, remote, &headers, true)?;
+    let mut db = s.db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock".into()))?;
+    desk_test_catalog_root(&s, &db).map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "synthetic source not validated".into()))?;
+    desk_album_undo(&mut db, request).map(Json)
+}
+fn desk_album_undo(db: &mut Connection, request: DeskAlbumUndo) -> Result<serde_json::Value, DeskHttpError> {
+    desk_receipt_setup(db).map_err(desk_internal)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(desk_internal)?;
+    desk_identity(&tx, &request.library_id, &request.generation, request.revision)?;
+    let payload: String = tx.query_row("SELECT payload FROM temp.desk_album_receipt", [], |r| r.get(0))
+        .map_err(|e| if matches!(e,rusqlite::Error::QueryReturnedNoRows) {desk_conflict()} else {desk_internal(e)})?;
+    let record: DeskUndoReceipt = serde_json::from_str(&payload).map_err(|_| desk_conflict())?;
+    if record.receipt != request.receipt || record.revision != request.revision
+        || record.library_id != request.library_id || record.generation != request.generation {
+        return Err(desk_conflict());
+    }
+    for item in &record.added {
+        let valid: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM photos p JOIN album_items i ON i.uid=p.uid
+            JOIN albums a ON a.album_id=i.album_id WHERE p.uid=?1 AND p.sha256=?2 AND p.status='active'
+            AND a.album_id=?3 AND a.kind='manual')", rusqlite::params![item.uid,item.sha256,record.album_id],
+            |r| r.get(0)).map_err(desk_internal)?;
+        if !valid { return Err(desk_conflict()); }
+    }
+    for item in &record.added {
+        if !remove_album_photo(&tx,&record.album_id,&item.uid).map_err(desk_internal)? {
+            return Err(desk_conflict());
+        }
+    }
+    tx.execute("DELETE FROM temp.desk_album_receipt", []).map_err(desk_internal)?;
+    let revision = desk_next_revision(&tx,request.revision)?;
+    tx.commit().map_err(desk_internal)?;
+    Ok(serde_json::json!({"revision":revision,"album_id":record.album_id,
+        "removed":record.added.iter().map(|i| &i.uid).collect::<Vec<_>>() }))
+}
+async fn desk_album_create_api(
+    State(s): State<AppState>, ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap, Json(request): Json<DeskAlbumCreate>,
+) -> Result<Json<serde_json::Value>, DeskHttpError> {
+    desk_guard(&s, remote, &headers, true)?;
+    let mut db = s.db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock".into()))?;
+    desk_test_catalog_root(&s, &db).map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "synthetic source not validated".into()))?;
+    desk_receipt_setup(&db).map_err(desk_internal)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(desk_internal)?;
+    desk_identity(&tx,&request.library_id,&request.generation,request.revision)?;
+    let id = create_album(&tx,&request.name).map_err(|_| (StatusCode::BAD_REQUEST,"invalid album name".into()))?;
+    tx.execute("DELETE FROM temp.desk_album_receipt", []).map_err(desk_internal)?;
+    let revision = desk_next_revision(&tx,request.revision)?;
+    tx.commit().map_err(desk_internal)?;
+    Ok(Json(serde_json::json!({"album_id":id,"revision":revision})))
 }
 
 async fn remove_album_photo_api(
@@ -853,7 +981,10 @@ fn router(state: AppState) -> Router {
         .route("/v1/timeline", get(timeline_api))
         .route("/v1/sources", get(sources_api))
         .route("/v1/albums", get(albums_api).post(create_album_api))
+        .route("/v1/desk/capabilities", get(desk_capabilities_api))
         .route("/v1/desk/album-batch", axum::routing::post(desk_album_batch_api))
+        .route("/v1/desk/album-undo", axum::routing::post(desk_album_undo_api))
+        .route("/v1/desk/album-create", axum::routing::post(desk_album_create_api))
         .route(
             "/v1/virtual-albums",
             get(virtual_albums_api).post(create_virtual_album_api),
