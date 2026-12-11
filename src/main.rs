@@ -2668,7 +2668,12 @@ fn run(trace: StartupTrace) -> Result<(), Box<dyn std::error::Error>> {
         trace.record("desk.resume", &format!("Возобновление синтетической сессии {}", test.id));
         Some(test)
     } else { None };
-    let headless = desk_test.is_none() && std::env::var_os("PFS_HEADLESS").is_some();
+    // Explicit opt-in for testing the browser desk without WebView2.
+    let headless = if desk_test.is_some() {
+        std::env::var_os("PFS_DESK_HEADLESS").is_some()
+    } else {
+        std::env::var_os("PFS_HEADLESS").is_some()
+    };
     let mode = if headless {
         "без окна"
     } else {
@@ -2687,6 +2692,9 @@ fn run(trace: StartupTrace) -> Result<(), Box<dyn std::error::Error>> {
     trace.record("catalog.ready", "каталог открыт");
     if headless {
         trace.record("headless.begin", "запуск сервера без окна");
+        if desk_test.is_some() {
+            println!("Синтетический фотостол: http://127.0.0.1:{port}/ipad/desk/");
+        }
         return run_headless(std_listener, state);
     }
     let api_url = format!("http://127.0.0.1:{port}");
