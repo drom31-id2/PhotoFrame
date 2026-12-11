@@ -1673,8 +1673,46 @@ fn catalog_backup_validate(db: &Connection, root: &Path, hashes: &[String], revi
     Ok(())
 }
 
+// Compare every active row against the actual synthetic source, not merely
+// the hashes stored in the backed-up database. Never follow reparse points.
+fn catalog_file_check(db: &Connection, root: &Path) -> Result<serde_json::Value, String> {
+    desk_regular_path(root, true).map_err(|e| e.to_string())?;
+    if root.canonicalize().map_err(|e| e.to_string())? != root {
+        return Err("Путь источника изменился.".into());
+    }
+    let mut stmt = db.prepare("SELECT rel_path,sha256,size FROM photos WHERE status='active' ORDER BY rel_path").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, u64>(2)?))).map_err(|e| e.to_string())?;
+    let mut checked = 0usize;
+    let mut issues = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for row in rows {
+        let (relative, expected, size) = row.map_err(|e| e.to_string())?;
+        let result = (|| -> Result<(), String> {
+            let rel = organization::desk_relative_path(&relative).map_err(|e| e.to_string())?;
+            if !seen.insert(relative.to_lowercase()) { return Err("Повторяющийся путь.".into()); }
+            let mut path = root.to_path_buf();
+            let count = rel.components().count();
+            for (i, part) in rel.components().enumerate() {
+                path.push(part.as_os_str());
+                desk_regular_path(&path, i + 1 < count).map_err(|e| e.to_string())?;
+            }
+            if std::fs::metadata(&path).map_err(|e| e.to_string())?.len() != size
+                || catalog_backup_hash(&path)? != expected {
+                return Err("Размер или SHA-256 не совпадает.".into());
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => checked += 1,
+            Err(error) => issues.push(serde_json::json!({"path":relative,"reason":error})),
+        }
+    }
+    Ok(serde_json::json!({"matched":checked,"issues":issues,"all_matched":issues.is_empty()}))
+}
+
 #[tauri::command]
 fn catalog_desk_restore_copy(state: tauri::State<'_, AppState>, backup_id: String) -> Result<serde_json::Value, String> {
+    let _live_guard = state.db.lock().map_err(|_| "database lock poisoned".to_string())?;
     let session = state.desk_test_id.ok_or("Доступно только в тестовой сессии.")?;
     let root = state.desk_test_root.as_ref().ok_or("Нет тестового источника.")?;
     let hashes = state.desk_test_hashes.as_deref().ok_or("Нет контрольных хешей.")?;
@@ -1713,15 +1751,16 @@ fn catalog_desk_restore_copy(state: tauri::State<'_, AppState>, backup_id: Strin
     if catalog_backup_hash(&source)? != expected { return Err("Копия изменилась во время восстановления.".into()); }
     let restored = Connection::open_with_flags(&output, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
     catalog_backup_validate(&restored, root, hashes, revision)?;
+    let file_check = catalog_file_check(&restored, root)?;
     drop(restored);
     OpenOptions::new().write(true).open(&output).map_err(|e| e.to_string())?.sync_all().map_err(|e| e.to_string())?;
     let report = serde_json::json!({"kind":"detached-catalog", "revision":revision, "backup_id":id,
         "sha256":catalog_backup_hash(&output)?, "active_catalog_changed":false, "originals_included":false,
-        "file_locations_verified":false});
+        "file_locations_verified":file_check["all_matched"], "file_check":file_check});
     let mut marker = OpenOptions::new().create_new(true).write(true).open(destination.join("COMPLETE.json")).map_err(|e| e.to_string())?;
     serde_json::to_writer_pretty(&mut marker, &report).map_err(|e| e.to_string())?;
     marker.sync_all().map_err(|e| e.to_string())?;
-    Ok(serde_json::json!({"path":destination, "revision":revision, "active_catalog_changed":false}))
+    Ok(serde_json::json!({"path":destination, "revision":revision, "active_catalog_changed":false, "file_check":file_check}))
 }
 
 #[tauri::command]
