@@ -579,6 +579,8 @@ struct CatalogHeader {
 #[serde(tag = "record", content = "value")]
 enum CatalogRecord {
     Header { header: CatalogHeader },
+    ExfatPrepared { fingerprint: Fingerprint },
+    ExfatMoved { fingerprint: Fingerprint },
     CatalogApplied,
     Complete,
     Recovered,
@@ -591,6 +593,8 @@ struct CatalogJournalState {
     complete: bool,
     recovered: bool,
     valid_len: u64,
+    exfat_prepared: Option<Fingerprint>,
+    exfat_moved: Option<Fingerprint>,
 }
 
 fn append_catalog_record(file: &mut File, record: &CatalogRecord) -> Result<(), Error> {
@@ -624,10 +628,25 @@ fn catalog_manifest_state(path: &Path) -> Result<CatalogJournalState, Error> {
             (0, CatalogRecord::Header { header }) if state.header.is_none() => {
                 state.header = Some(header);
             }
-            (_, CatalogRecord::CatalogApplied) if state.header.is_some() && !state.applied => {
+            (_, CatalogRecord::ExfatPrepared { fingerprint })
+                if state.header.is_some() && !state.applied && !state.recovered
+                    && state.exfat_prepared.is_none() =>
+            {
+                state.exfat_prepared = Some(fingerprint);
+            }
+            (_, CatalogRecord::ExfatMoved { fingerprint })
+                if state.exfat_prepared.is_some() && state.exfat_moved.is_none()
+                    && !state.applied && !state.recovered =>
+            {
+                state.exfat_moved = Some(fingerprint);
+            }
+            (_, CatalogRecord::CatalogApplied) if state.header.is_some() && !state.applied
+                && !state.recovered
+                && (state.exfat_prepared.is_none() || state.exfat_moved.is_some()) =>
+            {
                 state.applied = true;
             }
-            (_, CatalogRecord::Complete) if state.applied && !state.complete => {
+            (_, CatalogRecord::Complete) if state.applied && !state.complete && !state.recovered => {
                 state.complete = true;
             }
             (_, CatalogRecord::Recovered)
@@ -648,6 +667,152 @@ fn catalog_manifest_state(path: &Path) -> Result<CatalogJournalState, Error> {
         ));
     }
     Ok(state)
+}
+
+// Windows exFAT has no hard links or metadata journal. Use a separate, opt-in
+// catalog protocol: intent -> handle-bound no-replace rename -> observed new
+// fingerprint -> SQLite commit. Never infer a changed file ID from a hash alone.
+#[cfg(windows)]
+fn is_exfat(path: &Path) -> Result<bool, Error> {
+    use std::{ffi::c_void, os::windows::io::AsRawHandle};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetVolumeInformationByHandleW(
+            file: *mut c_void, volume_name: *mut u16, volume_name_size: u32,
+            serial: *mut u32, maximum_component: *mut u32, flags: *mut u32,
+            filesystem_name: *mut u16, filesystem_name_size: u32,
+        ) -> i32;
+    }
+    let file = File::open(path)?;
+    let mut name = [0u16; 32];
+    let result = unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle(), std::ptr::null_mut(), 0, std::ptr::null_mut(),
+            std::ptr::null_mut(), std::ptr::null_mut(), name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    };
+    if result == 0 {
+        return Err(Error::Io(io::Error::last_os_error()));
+    }
+    let end = name.iter().position(|value| *value == 0).unwrap_or(name.len());
+    Ok(String::from_utf16_lossy(&name[..end]).eq_ignore_ascii_case("exFAT"))
+}
+
+#[cfg(not(windows))]
+fn is_exfat(_path: &Path) -> Result<bool, Error> {
+    Ok(false)
+}
+
+#[cfg(windows)]
+fn validate_exfat_relative_path(path: &Path) -> Result<(), Error> {
+    for component in path.components() {
+        let Component::Normal(value) = component else {
+            return Err(Error::Unsafe("invalid relative exFAT path".into()));
+        };
+        let value = value.to_str().ok_or_else(|| Error::Unsafe("invalid UTF-16 name".into()))?;
+        if value.ends_with('.') || value.ends_with(' ') || value.chars().any(|c|
+            c.is_control() || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*')) {
+            return Err(Error::Unsafe("unsafe Windows file name".into()));
+        }
+    }
+    Ok(())
+}
+
+/// Rename only the opened object. The exclusive write/delete sharing mode keeps
+/// other processes from substituting or editing that file while it is moved.
+#[cfg(windows)]
+fn rename_open_file_no_replace(file: &File, destination: &Path) -> Result<(), Error> {
+    use std::{ffi::c_void, mem::{offset_of, size_of}, os::windows::{ffi::OsStrExt, io::AsRawHandle}};
+    #[repr(C)]
+    struct RenameInfo {
+        flags: u32, // FILE_RENAME_INFO union: ReplaceIfExists = FALSE
+        root_directory: *mut c_void,
+        file_name_length: u32,
+        file_name: [u16; 1],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetFileInformationByHandle(
+            file: *mut c_void, class: i32, information: *mut c_void, size: u32,
+        ) -> i32;
+    }
+    let name: Vec<u16> = destination.as_os_str().encode_wide().collect();
+    if name.is_empty() || name.contains(&0) || !destination.is_absolute() {
+        return Err(Error::Unsafe("invalid absolute rename destination".into()));
+    }
+    let name_bytes = name.len().checked_mul(2)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| Error::Unsafe("rename destination is too long".into()))?;
+    let offset = offset_of!(RenameInfo, file_name);
+    let len = (offset + name_bytes as usize + 2).max(size_of::<RenameInfo>());
+    let buffer_size = u32::try_from(len)
+        .map_err(|_| Error::Unsafe("rename buffer is too large".into()))?;
+    // Native-pointer alignment, zero flags, NULL RootDirectory, trailing NUL.
+    let mut buffer = vec![0usize; len.div_ceil(size_of::<usize>())];
+    let base = buffer.as_mut_ptr().cast::<u8>();
+    let result = unsafe {
+        let info = base.cast::<RenameInfo>();
+        std::ptr::addr_of_mut!((*info).file_name_length).write(name_bytes);
+        std::ptr::copy_nonoverlapping(name.as_ptr(), base.add(offset).cast::<u16>(), name.len());
+        // FileRenameInfo = 3. No replace; no cross-volume copy fallback.
+        SetFileInformationByHandle(file.as_raw_handle(), 3, base.cast::<c_void>(), buffer_size)
+    };
+    if result == 0 {
+        return Err(Error::Io(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn exfat_move_under_lock(
+    root: &Path, header: &CatalogHeader, expected: &Fingerprint, journal: &mut File,
+) -> Result<File, Error> {
+    use std::os::windows::fs::OpenOptionsExt;
+    validate_exfat_relative_path(&header.from)?;
+    validate_exfat_relative_path(&header.to)?;
+    if header.from.extension().map(|s| s.to_string_lossy().to_ascii_lowercase())
+        != header.to.extension().map(|s| s.to_string_lossy().to_ascii_lowercase()) {
+        return Err(Error::Unsafe("exFAT rename must preserve the media extension".into()));
+    }
+    let source = checked_path(root, &header.from, false)?;
+    let destination = checked_path(root, &header.to, true)?;
+    // GENERIC_READ | DELETE; permit readers only; open the object, not a link.
+    let guard = OpenOptions::new().read(true).access_mode(0x80000000 | 0x00010000)
+        .share_mode(0x00000001).custom_flags(0x00200000).open(&source)?;
+    let metadata = guard.metadata()?;
+    if is_reparse(&metadata) || !metadata.is_file()
+        || file_object_id_from_handle(&guard, &metadata)? != expected.object_id
+        || file_fingerprint(&source)? != *expected {
+        return Err(Error::Conflict("exFAT source changed before rename".into()));
+    }
+    append_catalog_record(journal, &CatalogRecord::ExfatPrepared { fingerprint: expected.clone() })?;
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    checked_path(root, &header.to, true)?;
+    if exists_no_follow(&destination)? {
+        return Err(Error::Conflict("exFAT destination already exists".into()));
+    }
+    rename_open_file_no_replace(&guard, &destination)?;
+    let target = checked_path(root, &header.to, false)?;
+    let observed = file_fingerprint(&target)?;
+    // A rename can legitimately change the file ID. Bind the new path to the
+    // still-open renamed object and record the NEW identity before SQLite.
+    if exists_no_follow(&source)? || observed.sha256 != expected.sha256
+        || observed.size != expected.size
+        || file_object_id_from_handle(&guard, &guard.metadata()?)? != observed.object_id {
+        return Err(Error::Conflict("exFAT rename could not be verified; recovery required".into()));
+    }
+    append_catalog_record(journal, &CatalogRecord::ExfatMoved { fingerprint: observed })?;
+    Ok(guard) // Keep the file protected until the catalog commit and marker.
+}
+
+#[cfg(not(windows))]
+fn exfat_move_under_lock(
+    _root: &Path, _header: &CatalogHeader, _expected: &Fingerprint, _journal: &mut File,
+) -> Result<File, Error> {
+    Err(Error::Unsafe("exFAT Windows rename is unavailable on this platform".into()))
 }
 
 fn catalog_paths(journal_dir: &Path, id: &str) -> (PathBuf, PathBuf) {
@@ -780,6 +945,12 @@ pub fn catalog_move(
             "source file no longer matches the indexed UID".into(),
         ));
     }
+    let use_exfat = is_exfat(&source)?;
+    // Experimental backend is reachable only in an explicitly requested test.
+    // Production Tauri write commands remain unregistered.
+    if use_exfat && !cfg!(test) {
+        return Err(Error::WritesDisabled);
+    }
     let plan = Plan {
         moves: vec![Move {
             from: from.to_path_buf(),
@@ -818,6 +989,21 @@ pub fn catalog_move(
             header: header.clone(),
         },
     )?;
+    if use_exfat {
+        let result = (|| {
+            let _guard = exfat_move_under_lock(&root, &header, &fingerprint, &mut journal)?;
+            update_catalog_path(conn, &header, from, to, true)?;
+            append_catalog_record(&mut journal, &CatalogRecord::CatalogApplied)?;
+            append_catalog_record(&mut journal, &CatalogRecord::Complete)
+        })();
+        drop(journal);
+        if let Err(error) = result {
+            // Do not turn an uncertain move into success. Startup recovery
+            // may reconcile a recorded destination, or stop without guessing.
+            return Err(recover_after_failure(conn, directory, &manifest, error, &root));
+        }
+        return Ok(id);
+    }
     drop(journal);
 
     if let Err(error) = apply_under_lock(
@@ -927,6 +1113,13 @@ fn recover_catalog_manifest_under_lock(
             "catalog row conflicts with pending recovery record".into(),
         ));
     }
+    if let Some(prepared) = state.exfat_prepared.as_ref() {
+        if !cfg!(windows) {
+            return Err(Error::Unsafe("Windows exFAT recovery requires Windows".into()));
+        }
+        return recover_exfat_catalog(conn, &root, &header, &db_path, manifest,
+            prepared, state.exfat_moved.as_ref(), state.applied, state.valid_len);
+    }
     let (_, filesystem_journal) = catalog_paths(journal_dir, file_id);
     match fs::symlink_metadata(&filesystem_journal) {
         Ok(metadata) if is_reparse(&metadata) || !metadata.is_file() => {
@@ -964,6 +1157,55 @@ fn recover_catalog_manifest_under_lock(
     journal.sync_all()?;
     append_catalog_record(&mut journal, &CatalogRecord::Recovered)?;
     Ok(())
+}
+
+/// exFAT recovery is forward-only after a verified rename; before it, retain
+/// the old path. Ambiguous states are never resolved by matching content alone.
+fn recover_exfat_catalog(
+    conn: &mut Connection, root: &Path, header: &CatalogHeader, db_path: &str,
+    manifest: &Path, prepared: &Fingerprint, moved: Option<&Fingerprint>,
+    applied: bool, valid_len: u64,
+) -> Result<(), Error> {
+    let src = checked_path(root, &header.from, true)?;
+    let dst = checked_path(root, &header.to, true)?;
+    if prepared.sha256 != header.sha256 || prepared.size != header.size
+        || moved.is_some_and(|value| value.sha256 != header.sha256 || value.size != header.size) {
+        return Err(Error::InvalidJournal("exFAT fingerprints conflict with indexed content".into()));
+    }
+    let source_exists = exists_no_follow(&src)?;
+    let target_exists = exists_no_follow(&dst)?;
+    let mut journal = OpenOptions::new().read(true).write(true).open(manifest)?;
+    if source_exists && !target_exists && moved.is_none() && !applied
+        && db_path == normalized_rel(&header.from) && file_fingerprint(&src)? == *prepared {
+        journal.set_len(valid_len)?;
+        journal.seek(SeekFrom::End(0))?;
+        journal.sync_all()?;
+        return append_catalog_record(&mut journal, &CatalogRecord::Recovered);
+    }
+    if !source_exists && target_exists {
+        if let Some(expected) = moved {
+            // A confirmed new fingerprint is mandatory. Even a byte-identical
+            // file cannot substitute for an unrecorded post-rename identity.
+            if file_fingerprint(&dst)? == *expected && is_exfat(&dst)? {
+                if db_path == normalized_rel(&header.from) {
+                    update_catalog_path(conn, header, &header.from, &header.to, true)?;
+                } else if db_path != normalized_rel(&header.to) {
+                    return Err(Error::Conflict("exFAT catalog path changed".into()));
+                }
+                journal.set_len(valid_len)?;
+                journal.seek(SeekFrom::End(0))?;
+                journal.sync_all()?;
+                if !applied {
+                    append_catalog_record(&mut journal, &CatalogRecord::CatalogApplied)?;
+                }
+                return append_catalog_record(&mut journal, &CatalogRecord::Complete);
+            }
+        }
+    }
+    Err(Error::Conflict(format!(
+        "Ambiguous exFAT recovery for {}; no automatic file change or scan allowed",
+        header.uid
+    )))
 }
 
 /// Reconcile all unfinished catalog-aware operations before any source scan.
