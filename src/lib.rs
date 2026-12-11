@@ -1532,9 +1532,12 @@ mod tests {
         std::fs::create_dir_all(&temp_root).unwrap();
         let d = tempfile::tempdir_in(temp_root).unwrap();
         let root = d.path().join("registered-test-source");
-        let previews = d.path().join("previews");
-        let journal_dir = d.path().join("organization-journals");
-        let database = d.path().join("test-catalog.sqlite3");
+        // The source may be exFAT, but preview publication still requires hard
+        // links. Keep application data on the separate system test volume.
+        let data = tempfile::tempdir().unwrap();
+        let previews = data.path().join("previews");
+        let journal_dir = data.path().join("organization-journals");
+        let database = data.path().join("test-catalog.sqlite3");
         std::fs::create_dir(&root).unwrap();
         image::RgbImage::from_pixel(12, 8, image::Rgb([31, 80, 144]))
             .save(root.join("first.png"))
