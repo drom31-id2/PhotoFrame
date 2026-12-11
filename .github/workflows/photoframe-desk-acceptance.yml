@@ -2,7 +2,7 @@ name: PhotoFrame browser acceptance
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/photoframe-desk-acceptance.yml']
+    paths: ['.github/workflows/photoframe-desk-acceptance.yml', 'tools/ci-desk-acceptance.py']
   workflow_dispatch:
 permissions:
   contents: read
