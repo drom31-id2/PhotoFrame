@@ -1770,6 +1770,10 @@ mod tests {
             [],
         )
         .unwrap();
+        // Simulate a torn final JSON record, not merely a missing completion marker.
+        std::io::Write::write_all(&mut manifest_file, b"{\"record\":\"CatalogApp").unwrap();
+        manifest_file.sync_all().unwrap();
+        drop(manifest_file);
         drop(conn); // Симуляция перезапуска между commit SQLite и завершением manifest.
 
         let mut reopened = Connection::open(&database).unwrap();
