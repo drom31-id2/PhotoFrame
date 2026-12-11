@@ -101,10 +101,10 @@ if ((window.__TAURI__ && /^http:\/\/127\.0\.0\.1:\d+$/.test(window.__PFS_API_BAS
       const id=window.prompt('UUID резервной копии из папки catalog-backup-…',backupId);
       if(id===null)return;
       if(!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id.trim())){feedback.textContent='Укажите UUID копии.';return;}
-      if(!window.confirm('Создать отдельный восстановленный каталог? Рабочая база и фотографии не изменятся. Пути снимков в копии могут быть устаревшими.'))return;
+      if(!window.confirm('Создать отдельный восстановленный каталог? Рабочая база и фотографии не изменятся. Пути и содержимое снимков будут проверены.'))return;
       busy=true;restore.disabled=backup.disabled=close.disabled=undoButton.disabled=true;
       feedback.textContent='Проверка и восстановление копии…';
-      try{const result=await invoke('catalog_desk_restore_copy',{backupId:id.trim()});feedback.textContent='Отдельный каталог восстановлен: '+result.path+' · ревизия '+result.revision+'. Рабочая база не изменена; пути снимков не проверены.';}
+      try{const result=await invoke('catalog_desk_restore_copy',{backupId:id.trim()});const check=result.file_check;feedback.textContent='Отдельный каталог восстановлен: '+result.path+' · ревизия '+result.revision+'. Рабочая база не изменена. '+(check?.all_matched?'Все снимки совпали ('+check.matched+').': 'Несовпадения: '+(check?.issues||[]).map(issue=>issue.path+' — '+issue.reason).join('; '));}
       catch(e){feedback.textContent='Ошибка: '+(e.message||e);}
       finally{busy=false;restore.disabled=backup.disabled=close.disabled=false;undoButton.disabled=!last;}
     };
