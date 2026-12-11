@@ -247,15 +247,41 @@ async fn snapshot(
     Ok(response)
 }
 
+#[derive(Serialize)]
+struct SourceAvailability {
+    #[serde(flatten)]
+    source: photoframe_sync::SourceRoot,
+    availability: &'static str,
+}
+
 async fn sources_api(
     State(s): State<AppState>,
-) -> Result<Json<Vec<photoframe_sync::SourceRoot>>, (StatusCode, String)> {
-    let db =
-        s.db.lock()
+) -> Result<Json<Vec<SourceAvailability>>, (StatusCode, String)> {
+    let roots = {
+        let db = s.db.lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock".into()))?;
-    registered_source_roots(&db)
-        .map(Json)
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
+        registered_source_roots(&db)
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+    };
+    let rows = tokio::task::spawn_blocking(move || {
+        roots.into_iter().map(|source| {
+            let availability = if source.status != "active" {
+                "inactive"
+            } else if desk_regular_path(&source.canonical_root, true).is_err() {
+                "unavailable"
+            } else {
+                match source.canonical_root.canonicalize() {
+                    Ok(path) if path == source.canonical_root => {
+                        if std::fs::read_dir(&path).is_ok() { "readable" } else { "unavailable" }
+                    }
+                    Ok(_) => "path_changed",
+                    Err(_) => "unavailable",
+                }
+            };
+            SourceAvailability { source, availability }
+        }).collect::<Vec<_>>()
+    }).await.map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    Ok(Json(rows))
 }
 
 async fn albums_api(
