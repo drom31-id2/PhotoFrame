@@ -1360,6 +1360,52 @@ pub fn recover_catalog_moves(
     Ok(recovered)
 }
 
+#[derive(Serialize)]
+pub struct DeskJournalEntry {
+    pub id: String,
+    pub uid: String,
+    pub from: String,
+    pub to: String,
+    pub state: String,
+    pub modified: u64,
+}
+
+/// Read actual persisted records, including reverse moves and incomplete states.
+/// This is an audit trail, not an inferred persistent undo stack.
+pub fn desk_journal_entries(root: &Path, directory: &Path) -> Result<Vec<DeskJournalEntry>, Error> {
+    let root = canonical_root(root)?;
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut output = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".catalog.jsonl")) else { continue; };
+        if Uuid::parse_str(id).is_err() { continue; }
+        let metadata = fs::symlink_metadata(entry.path())?;
+        if is_reparse(&metadata) || !metadata.is_file() || metadata.len() > 1024 * 1024 {
+            return Err(Error::InvalidJournal("invalid journal file".into()));
+        }
+        let state = catalog_manifest_state(&entry.path())?;
+        let header = state.header.ok_or_else(|| Error::InvalidJournal("missing header".into()))?;
+        if header.root != root || header.id != id {
+            return Err(Error::InvalidJournal("journal belongs to another source".into()));
+        }
+        let status = if state.complete { "completed" } else if state.recovered { "recovered" } else { "pending" };
+        let modified = metadata.modified()?.duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_secs();
+        output.push(DeskJournalEntry {
+            id: id.to_string(), uid: header.uid, from: normalized_rel(&header.from),
+            to: normalized_rel(&header.to), state: status.into(), modified,
+        });
+    }
+    output.sort_by(|a,b| b.modified.cmp(&a.modified).then_with(|| a.id.cmp(&b.id)));
+    Ok(output)
+}
+
 /// Undo one completed catalog move as a new journaled, single-UID move.
 pub fn undo_catalog_move(
     conn: &mut Connection,

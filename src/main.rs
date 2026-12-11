@@ -1454,6 +1454,54 @@ fn catalog_desk_move(
 }
 
 #[tauri::command]
+fn catalog_desk_history(state: tauri::State<'_, AppState>) -> Result<Vec<organization::DeskJournalEntry>, String> {
+    // History remains readable even when file writes have stopped.
+    let root = state.desk_test_root.as_ref().ok_or("Доступно только в тесте.")?;
+    let _db = state.db.lock().map_err(|_| "database lock poisoned".to_string())?;
+    organization::desk_journal_entries(root, &state.data_dir.join("organization-journals"))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn catalog_desk_backup(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    let db = state.db.lock().map_err(|_| "database lock poisoned".to_string())?;
+    let (root, _) = desk_test_catalog_root(&state, &db)?;
+    let journals = state.data_dir.join("organization-journals");
+    let records = organization::desk_journal_entries(&root, &journals).map_err(|e| e.to_string())?;
+    if records.iter().any(|r| r.state == "pending") {
+        return Err("Есть незавершённая операция. Копирование каталога заблокировано.".into());
+    }
+    // A unique private directory prevents overwriting any previous backup.
+    let destination = state.data_dir.join(format!("catalog-backup-{}", Uuid::new_v4()));
+    std::fs::create_dir(&destination).map_err(|e| e.to_string())?;
+    let copy_path = destination.join("catalog.sqlite3");
+    db.backup(rusqlite::DatabaseName::Main, &copy_path, None).map_err(|e| e.to_string())?;
+    let copy = Connection::open_with_flags(&copy_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| e.to_string())?;
+    let integrity: String = copy.query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    let revision = photoframe_sync::revision(&db).map_err(|e| e.to_string())?;
+    if integrity != "ok" || photoframe_sync::revision(&copy).map_err(|e| e.to_string())? != revision {
+        return Err("Копия не прошла проверку; не используйте её.".into());
+    }
+    drop(copy);
+    File::open(&copy_path).map_err(|e| e.to_string())?.sync_all().map_err(|e| e.to_string())?;
+    let manifest = serde_json::json!({
+        "kind": "catalog-only-synthetic-backup",
+        "source": root,
+        "revision": revision,
+        "journal_summary": records,
+        "integrity": "ok",
+        "originals_included": false
+    });
+    let mut file = OpenOptions::new().create_new(true).write(true)
+        .open(destination.join("COMPLETE.json")).map_err(|e| e.to_string())?;
+    serde_json::to_writer_pretty(&mut file, &manifest).map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())?;
+    Ok(destination.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
 fn catalog_desk_undo(state: tauri::State<'_, AppState>, journal_id: String) -> Result<(), String> {
     let root = state.desk_test_root.as_ref()
         .ok_or("Отмена файлов доступна только в изолированном тесте.")?;
@@ -1917,6 +1965,8 @@ fn run(trace: StartupTrace) -> Result<(), Box<dyn std::error::Error>> {
             catalog_desk_preview,
             catalog_desk_move,
             catalog_desk_undo,
+            catalog_desk_history,
+            catalog_desk_backup,
             remove_source,
             get_autostart,
             set_autostart,

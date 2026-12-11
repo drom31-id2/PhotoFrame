@@ -615,3 +615,8 @@ body[data-pf-palette="retro"] #viewer.pf-frame-mode .vw-body{background:#152626!
 .pf-batch-dialog small{opacity:.85;line-height:1.4;}
 .pf-batch-rows{display:grid;gap:12px;max-height:42vh;overflow:auto;padding:2px;}
 .pf-batch-row{display:grid;gap:6px;}
+
+.pf-physical-dialog select{box-sizing:border-box;width:100%;min-height:42px;padding:10px 12px;border-radius:12px;border:1px solid #c0dace55;background:#294545;color:inherit;font:inherit;}
+.pf-history-rows{display:grid;gap:8px;max-height:45vh;overflow:auto;margin:14px 0;}
+.pf-history-row{display:grid;gap:4px;padding:10px;border-radius:10px;background:#ffffff0e;overflow-wrap:anywhere;}
+.pf-history-row small{opacity:.7;}
