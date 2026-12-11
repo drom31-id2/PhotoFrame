@@ -943,11 +943,26 @@ pub fn catalog_move(
     to: impl AsRef<Path>,
     journal_dir: impl AsRef<Path>,
 ) -> Result<String, Error> {
-    let root = registered_catalog_root(conn, source_id, root.as_ref())?;
+    catalog_move_impl(conn, root.as_ref(), source_id, uid, from.as_ref(), to.as_ref(),
+        journal_dir.as_ref(), cfg!(test))
+}
+
+/// Only the desktop synthetic acceptance session may call this entry point.
+/// The caller must enforce a freshly generated, private synthetic source and catalog.
+pub fn catalog_move_for_desk_test(
+    conn: &mut Connection, root: &Path, source_id: &str, uid: &str,
+    from: &Path, to: &Path, journal_dir: &Path,
+) -> Result<String, Error> {
+    catalog_move_impl(conn, root, source_id, uid, from, to, journal_dir, true)
+}
+
+fn catalog_move_impl(
+    conn: &mut Connection, root: &Path, source_id: &str, uid: &str,
+    from: &Path, to: &Path, journal_dir: &Path, allow_exfat: bool,
+) -> Result<String, Error> {
+    let root = registered_catalog_root(conn, source_id, root)?;
     // Hold the same root lock across file changes, SQLite and completion markers.
     let _root_lock = acquire_root_lock(&root)?;
-    let from = from.as_ref();
-    let to = to.as_ref();
     let (indexed_path, sha256, size, status) = current_catalog_row(conn, source_id, uid)?;
     if status != "active" || indexed_path != normalized_rel(from) {
         return Err(Error::Conflict(
@@ -962,9 +977,9 @@ pub fn catalog_move(
         ));
     }
     let use_exfat = is_exfat(&source)?;
-    // Experimental backend is reachable only in an explicitly requested test.
-    // Production Tauri write commands remain unregistered.
-    if use_exfat && !cfg!(test) {
+    // The normal library entry point cannot enable exFAT in release builds.
+    // The only additional caller is the isolated desktop acceptance session.
+    if use_exfat && !allow_exfat {
         return Err(Error::WritesDisabled);
     }
     let plan = Plan {
@@ -981,7 +996,7 @@ pub fn catalog_move(
     if destination_indexed {
         return Err(Error::Conflict("destination path is already indexed".into()));
     }
-    let directory = journal_dir.as_ref();
+    let directory = journal_dir;
     if let Ok(metadata) = fs::symlink_metadata(directory) {
         if is_reparse(&metadata) || !metadata.is_dir() {
             return Err(Error::Unsafe(
@@ -1290,10 +1305,22 @@ pub fn undo_catalog_move(
     journal_dir: impl AsRef<Path>,
     journal_id: &str,
 ) -> Result<String, Error> {
+    undo_catalog_move_impl(conn, root.as_ref(), journal_dir.as_ref(), journal_id, cfg!(test))
+}
+
+pub fn undo_catalog_move_for_desk_test(
+    conn: &mut Connection, root: &Path, journal_dir: &Path, journal_id: &str,
+) -> Result<String, Error> {
+    undo_catalog_move_impl(conn, root, journal_dir, journal_id, true)
+}
+
+fn undo_catalog_move_impl(
+    conn: &mut Connection, root: &Path, directory: &Path, journal_id: &str,
+    allow_exfat: bool,
+) -> Result<String, Error> {
     let parsed = Uuid::parse_str(journal_id)
         .map_err(|_| Error::InvalidJournal("invalid catalog journal ID".into()))?;
     let id = parsed.to_string();
-    let directory = journal_dir.as_ref();
     let (manifest, _) = catalog_paths(directory, &id);
     let state = catalog_manifest_state(&manifest)?;
     if !state.complete || state.recovered {
@@ -1304,20 +1331,21 @@ pub fn undo_catalog_move(
     let header = state
         .header
         .expect("validated catalog journal has a header");
-    let canonical = registered_catalog_root(conn, &header.source_id, root.as_ref())?;
+    let canonical = registered_catalog_root(conn, &header.source_id, root)?;
     if canonical != header.root {
         return Err(Error::Unsafe(
             "selected root does not match the journal source".into(),
         ));
     }
-    catalog_move(
+    catalog_move_impl(
         conn,
-        canonical,
+        &canonical,
         &header.source_id,
         &header.uid,
         &header.to,
         &header.from,
         directory,
+        allow_exfat,
     )
 }
 

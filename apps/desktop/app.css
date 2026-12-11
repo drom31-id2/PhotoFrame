@@ -587,3 +587,20 @@ body[data-pf-palette="retro"] #viewer.pf-frame-mode .vw-body{background:#152626!
 #app .desk-tray .desk-head{display:flex!important;align-items:center!important;justify-content:space-between!important;flex-wrap:wrap!important;gap:12px!important;}
 #app .desk-tray .desk-head>strong{width:auto!important;flex:0 0 auto!important;line-height:1.2;margin:0!important;}
 #app .desk-tray .pf-desk-actions{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:8px;min-width:0;}
+
+
+/* Synthetic physical-folder acceptance: visually distinct from virtual albums. */
+#app .desk-tray .pf-physical-target{border:1px dashed #c4e5d7aa!important;background:#486c65!important;color:#f1f6ef!important;}
+#app .desk-tray .pf-physical-target.drop-active{outline:2px solid #f1d49a;outline-offset:3px;}
+.pf-physical-dialog{box-sizing:border-box;width:min(510px,calc(100vw - 32px));padding:24px;border:1px solid #c0dace55;border-radius:22px;background:#294545;color:#f2f5ee;box-shadow:0 24px 90px #08191580;}
+.pf-physical-dialog::backdrop{background:#07171499;backdrop-filter:blur(6px);}
+.pf-physical-dialog form{display:grid;gap:16px;}
+.pf-physical-dialog h2,.pf-physical-dialog p{margin:0;}
+.pf-physical-dialog label{display:grid;gap:6px;font-size:13px;}
+.pf-physical-dialog code{overflow-wrap:anywhere;padding:9px 12px;border-radius:10px;background:#ffffff10;}
+.pf-physical-dialog input{box-sizing:border-box;width:100%;min-height:42px;padding:10px 12px;border-radius:12px;border:1px solid #c0dace55;background:#ffffff12;color:inherit;font:inherit;}
+.pf-physical-dialog [data-feedback]{font-size:13px;line-height:1.5;min-height:20px;overflow-wrap:anywhere;}
+.pf-physical-dialog .pf-physical-buttons{display:flex;justify-content:flex-end;gap:10px;}
+.pf-physical-dialog button{min-height:40px;padding:0 18px;border-radius:20px;border:1px solid #ffffff36;background:#ffffff18;color:inherit;cursor:pointer;}
+.pf-physical-dialog button[type="submit"]{background:#d2e2d8;color:#203a37;}
+.pf-physical-dialog button:disabled{opacity:.5;cursor:default;}

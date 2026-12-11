@@ -78,6 +78,8 @@ struct AppState {
     lan_enabled: bool,
     pairing_token: Arc<RwLock<Option<String>>>,
     _catalog_lock: Arc<File>,
+    desk_test_root: Option<PathBuf>,
+    desk_test_history: Arc<Mutex<Vec<String>>>,
 }
 
 fn publish_scan_progress(state: &AppState, progress: ScanProgress) {
@@ -807,11 +809,49 @@ fn configured_lan_enabled() -> Result<bool, Box<dyn std::error::Error>> {
         .unwrap_or(false))
 }
 
+/// A dedicated launch mode creates both roots from scratch. It never opens an
+/// existing production catalog or accepts an existing photo folder for writes.
+struct DeskTest {
+    source: PathBuf,
+    data: PathBuf,
+}
+
+fn prepare_desk_test(base: &Path) -> Result<DeskTest, Box<dyn std::error::Error>> {
+    let base = base.canonicalize()?;
+    if !base.is_dir() {
+        return Err("Требуется существующий диск или тестовая папка".into());
+    }
+    let id = Uuid::new_v4();
+    let data = std::env::temp_dir().join(format!("PhotoFrame-DeskData-{id}"));
+    std::fs::create_dir(&data)?;
+    let probe = data.join("storage-probe");
+    let link = data.join("storage-probe-link");
+    std::fs::write(&probe, b"test-only")?;
+    // Existing preview publication needs hard-link-capable local storage.
+    std::fs::hard_link(&probe, &link)
+        .map_err(|e| format!("Служебные данные теста требуют NTFS-совместимого TEMP: {e}"))?;
+    std::fs::remove_file(&link)?;
+    std::fs::remove_file(&probe)?;
+    let source = base.join(format!("PhotoFrame-DeskTest-{id}"));
+    std::fs::create_dir(&source)?;
+    std::fs::create_dir(source.join("Разобранные"))?;
+    image::RgbImage::from_pixel(640, 480, image::Rgb([65, 107, 102]))
+        .save(source.join("01.png"))?;
+    std::fs::copy(source.join("01.png"), source.join("02.png"))?;
+    image::RgbImage::from_pixel(480, 640, image::Rgb([164, 138, 184]))
+        .save(source.join("03.png"))?;
+    Ok(DeskTest { source: source.canonicalize()?, data: data.canonicalize()? })
+}
+
 fn initialize_state(
     api_port: u16,
     lan_enabled: bool,
+    desk_test: Option<&DeskTest>,
 ) -> Result<AppState, Box<dyn std::error::Error>> {
-    let data_dir = data_directory()?;
+    let data_dir = match desk_test {
+        Some(test) => test.data.clone(),
+        None => data_directory()?,
+    };
     std::fs::create_dir_all(&data_dir)?;
     let catalog_lock = OpenOptions::new()
         .read(true)
@@ -829,9 +869,9 @@ fn initialize_state(
         [],
     )?;
     let registered_roots = registered_source_roots(&db)?;
-    let configured_root = std::env::var_os("PFS_SOURCE_DIR")
-        .map(PathBuf::from)
-        .or_else(|| {
+    let configured_root = desk_test.map(|test| test.source.clone()).or_else(|| {
+        std::env::var_os("PFS_SOURCE_DIR").map(PathBuf::from)
+    }).or_else(|| {
             if registered_roots.is_empty() {
                 return meta(&db, "source_root").ok().map(PathBuf::from);
             }
@@ -915,6 +955,8 @@ fn initialize_state(
         lan_enabled,
         pairing_token: Arc::new(RwLock::new(lan_enabled.then(generate_pairing_token))),
         _catalog_lock: Arc::new(catalog_lock),
+        desk_test_root: desk_test.map(|test| test.source.clone()),
+        desk_test_history: Arc::new(Mutex::new(Vec::new())),
     })
 }
 
@@ -978,6 +1020,9 @@ async fn choose_source(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<String, String> {
+    if state.desk_test_root.is_some() {
+        return Err("Тестовый каталог изолирован; добавление источников запрещено.".into());
+    }
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog().file().pick_folder(move |selection| {
         let _ = tx.send(selection);
@@ -1120,6 +1165,9 @@ async fn choose_organization_root(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<String, String> {
+    if state.desk_test_root.is_some() {
+        return Err("В тесте доступен только фотостол и его синтетический источник.".into());
+    }
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog().file().pick_folder(move |selection| {
         let _ = tx.send(selection);
@@ -1271,8 +1319,107 @@ fn rollback_organization(
     organization::rollback(&root, &journal).map_err(|error| error.to_string())
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeskMoveRequest {
+    source_id: String,
+    uid: String,
+    from: String,
+    to: String,
+}
+
+fn validate_desk_move(state: &AppState, db: &Connection, request: &DeskMoveRequest) -> Result<PathBuf, String> {
+    let root = state.desk_test_root.as_ref()
+        .ok_or("Физические операции доступны только в изолированном тесте.")?;
+    if !state.scan_ok.load(Ordering::Acquire) {
+        return Err("Каталог требует проверки; запись остановлена.".into());
+    }
+    let roots = registered_source_roots(db).map_err(|e| e.to_string())?;
+    if roots.len() != 1 || roots[0].root_id != request.source_id ||
+        roots[0].status != "active" || roots[0].canonical_root != *root {
+        return Err("Источник не принадлежит синтетической медиатеке.".into());
+    }
+    let from = Path::new(&request.from);
+    let to = Path::new(&request.to);
+    // First UI checkpoint deliberately supports just one physical target.
+    if to.parent() != Some(Path::new("Разобранные")) ||
+        to.file_name().is_none() || from.extension() != to.extension() ||
+        request.to.len() > 512 {
+        return Err("Выберите имя с исходным расширением в папке «Разобранные».".into());
+    }
+    let matched: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM photos WHERE uid=?1 AND source_id=?2 AND rel_path=?3 AND status='active')",
+        rusqlite::params![request.uid, request.source_id, request.from], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if !matched {
+        return Err("Фотография изменилась; обновите каталог.".into());
+    }
+    organization::preview(root, &OrganizationPlan {
+        moves: vec![OrganizationMove { from: from.to_path_buf(), to: to.to_path_buf() }],
+    }).map_err(|e| e.to_string())?;
+    Ok(root.clone())
+}
+
+#[tauri::command]
+fn catalog_desk_preview(state: tauri::State<'_, AppState>, request: DeskMoveRequest) -> Result<u64, String> {
+    let db = state.db.lock().map_err(|_| "database lock poisoned".to_string())?;
+    validate_desk_move(&state, &db, &request)?;
+    photoframe_sync::revision(&db).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn catalog_desk_move(
+    state: tauri::State<'_, AppState>, request: DeskMoveRequest, revision: u64, confirmed: bool,
+) -> Result<String, String> {
+    if !confirmed { return Err("Требуется подтверждение переноса.".into()); }
+    let mut db = state.db.lock().map_err(|_| "database lock poisoned".to_string())?;
+    let root = validate_desk_move(&state, &db, &request)?;
+    if photoframe_sync::revision(&db).map_err(|e| e.to_string())? != revision {
+        return Err("Каталог изменился после предпросмотра. Повторите подтверждение.".into());
+    }
+    let mut history = state.desk_test_history.lock().map_err(|_| "history lock poisoned".to_string())?;
+    state.scan_ok.store(false, Ordering::Release);
+    let result = organization::catalog_move_for_desk_test(
+        &mut db, &root, &request.source_id, &request.uid,
+        Path::new(&request.from), Path::new(&request.to), &state.data_dir.join("organization-journals"),
+    );
+    match result {
+        Ok(id) => {
+            history.push(id.clone());
+            state.scan_ok.store(true, Ordering::Release);
+            Ok(id)
+        }
+        Err(e) => Err(format!("Файловая операция остановлена, дальнейшая запись заблокирована: {e}")),
+    }
+}
+
+#[tauri::command]
+fn catalog_desk_undo(state: tauri::State<'_, AppState>, journal_id: String) -> Result<(), String> {
+    let root = state.desk_test_root.as_ref()
+        .ok_or("Отмена файлов доступна только в изолированном тесте.")?;
+    let mut db = state.db.lock().map_err(|_| "database lock poisoned".to_string())?;
+    let mut history = state.desk_test_history.lock().map_err(|_| "history lock poisoned".to_string())?;
+    if !state.scan_ok.load(Ordering::Acquire) || history.last() != Some(&journal_id) {
+        return Err("Можно отменить только последнее подтверждённое перемещение.".into());
+    }
+    state.scan_ok.store(false, Ordering::Release);
+    match organization::undo_catalog_move_for_desk_test(
+        &mut db, root, &state.data_dir.join("organization-journals"), &journal_id,
+    ) {
+        Ok(_) => {
+            history.pop();
+            state.scan_ok.store(true, Ordering::Release);
+            Ok(())
+        }
+        Err(e) => Err(format!("Отмена остановлена, дальнейшая запись заблокирована: {e}")),
+    }
+}
+
 #[tauri::command]
 fn remove_source(state: tauri::State<'_, AppState>, source_id: String) -> Result<String, String> {
+    if state.desk_test_root.is_some() {
+        return Err("Нельзя отключать синтетический источник в тесте.".into());
+    }
     let mut db = state
         .db
         .lock()
@@ -1332,6 +1479,9 @@ fn get_autostart(app: tauri::AppHandle) -> Result<bool, String> {
 
 #[tauri::command]
 fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    if app.state::<AppState>().desk_test_root.is_some() {
+        return Err("В тестовом режиме автозапуск не изменяется.".into());
+    }
     let manager = app.autolaunch();
     if enabled {
         manager.enable().map_err(|error| error.to_string())
@@ -1342,6 +1492,9 @@ fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
 
 #[tauri::command]
 fn set_lan_enabled(state: tauri::State<'_, AppState>, enabled: bool) -> Result<String, String> {
+    if state.desk_test_root.is_some() {
+        return Err("LAN в изолированном тесте отключён.".into());
+    }
     let db = state
         .db
         .lock()
@@ -1579,7 +1732,7 @@ fn run_in_browser(trace: &StartupTrace) -> Result<(), Box<dyn std::error::Error>
     let (listener, port) = browser_fallback::BrowserSession::bind()?;
     trace.record("catalog.begin", "открытие каталога");
     // Не читаем и не изменяем сохранённый выбор LAN для обычного запуска.
-    let state = initialize_state(port, false)?;
+    let state = initialize_state(port, false, None)?;
     trace.record("catalog.ready", "каталог открыт");
     let (session, open_url) = browser_fallback::BrowserSession::new(port);
     let routes = session.protect(router(state));
@@ -1657,7 +1810,14 @@ fn run(trace: StartupTrace) -> Result<(), Box<dyn std::error::Error>> {
         Some("--probe-webview2") => return run_webview_probe(trace),
         _ => {}
     }
-    let headless = std::env::var_os("PFS_HEADLESS").is_some();
+    let desk_test = if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--catalog-desk-test")) {
+        let base = std::env::args_os().nth(2).ok_or("Укажите диск для синтетических фото.")?;
+        let test = prepare_desk_test(Path::new(&base))?;
+        trace.record("desk.test", &format!("Синтетический источник: {}; служебные данные: {}",
+            test.source.display(), test.data.display()));
+        Some(test)
+    } else { None };
+    let headless = desk_test.is_none() && std::env::var_os("PFS_HEADLESS").is_some();
     let mode = if headless {
         "без окна"
     } else {
@@ -1668,11 +1828,11 @@ fn run(trace: StartupTrace) -> Result<(), Box<dyn std::error::Error>> {
         &format!("версия {}; режим: {mode}", env!("CARGO_PKG_VERSION")),
     );
     trace.record("config.begin", "чтение настроек сети");
-    let lan_enabled = configured_lan_enabled()?;
+    let lan_enabled = if desk_test.is_some() { false } else { configured_lan_enabled()? };
     trace.record("listener.begin", "открытие порта");
     let (std_listener, port) = bind_listener(lan_enabled)?;
     trace.record("catalog.begin", "открытие каталога");
-    let state = initialize_state(port, lan_enabled)?;
+    let state = initialize_state(port, lan_enabled, desk_test.as_ref())?;
     trace.record("catalog.ready", "каталог открыт");
     if headless {
         trace.record("headless.begin", "запуск сервера без окна");
@@ -1692,6 +1852,9 @@ fn run(trace: StartupTrace) -> Result<(), Box<dyn std::error::Error>> {
             choose_organization_root,
             preview_organization,
             list_organization_journals,
+            catalog_desk_preview,
+            catalog_desk_move,
+            catalog_desk_undo,
             remove_source,
             get_autostart,
             set_autostart,
@@ -1727,16 +1890,17 @@ fn run(trace: StartupTrace) -> Result<(), Box<dyn std::error::Error>> {
             let page_trace = trace.clone();
             let mut webview_builder =
                 WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()));
-            if let Some(path) =
-                std::env::var_os("PFS_WEBVIEW_DATA_DIR").filter(|value| !value.is_empty())
-            {
-                let path = PathBuf::from(path);
+            let test_mode = state.desk_test_root.is_some();
+            let profile = if test_mode { Some(state.data_dir.join("WebView2")) } else {
+                std::env::var_os("PFS_WEBVIEW_DATA_DIR").filter(|value| !value.is_empty()).map(PathBuf::from)
+            };
+            if let Some(path) = profile {
                 std::fs::create_dir_all(&path)?;
                 webview_builder = webview_builder.data_directory(path);
             }
             webview_builder
-                .initialization_script(format!("window.__PFS_API_BASE__ = {api_url:?};"))
-                .title("PhotoFrame Sync 2.0")
+                .initialization_script(format!("window.__PFS_API_BASE__ = {api_url:?}; window.__PFS_DESK_TEST__ = {test_mode};"))
+                .title(if test_mode { "PhotoFrame — ТЕСТ ФОТОСТОЛА" } else { "PhotoFrame Sync 2.0" })
                 .inner_size(1200.0, 850.0)
                 .min_inner_size(760.0, 520.0)
                 .on_page_load(move |_, payload| match payload.event() {
