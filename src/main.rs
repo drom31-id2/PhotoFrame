@@ -870,7 +870,7 @@ fn desk_fixture_catalog_matches(db: &Connection, expected: &[String]) -> rusqlit
     let mut stmt = db.prepare("SELECT sha256 FROM photos WHERE status='active' ORDER BY sha256")?;
     let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
     let actual = rows.collect::<Result<Vec<_>, _>>()?;
-    Ok(actual == expected)
+    Ok(actual.as_slice() == expected)
 }
 
 fn prepare_desk_test(base: &Path) -> Result<DeskTest, Box<dyn std::error::Error>> {

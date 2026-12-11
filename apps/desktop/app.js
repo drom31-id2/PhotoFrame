@@ -12,7 +12,9 @@ if ((window.__TAURI__ && /^http:\/\/127\.0\.0\.1:\d+$/.test(window.__PFS_API_BAS
   const pfDeskAllowed=new Set(['all','favorites','album','folders','memories','virtual']),pfDeskQueueKey='photoframe.desk.queue.v1';
   let pfDeskMode=false,pfDeskQueue=new Map();
   const pfPhysicalEnabled=window.__PFS_DESK_TEST__===true && !!window.__TAURI__;
-  const pfPhysicalSorted=new Map();
+  const pfPhysicalSorted=new Map(),pfPhysicalSortedKey='photoframe.physical-sorted.v1';
+  if(pfPhysicalEnabled)try{const rows=JSON.parse(localStorage.getItem(pfPhysicalSortedKey)||'[]');if(Array.isArray(rows))for(const row of rows.slice(0,10000)){if(!Array.isArray(row)||row.length!==3||!row.every(v=>typeof v==='string')||row[0].length>2048||row[1].length>128||row[2].length>512)continue;const [scope,uid,to]=row;if(!pfPhysicalSorted.has(scope))pfPhysicalSorted.set(scope,new Map());pfPhysicalSorted.get(scope).set(uid,to);}}catch(_){}
+  function pfSavePhysicalSorted(){if(!pfPhysicalEnabled)return true;try{const rows=[];for(const [scope,items] of pfPhysicalSorted)for(const [uid,to] of items)rows.push([scope,uid,to]);localStorage.setItem(pfPhysicalSortedKey,JSON.stringify(rows.slice(-10000)));return true;}catch(_){return false;}}
   const pfPhysicalPath=p=>p?[folderOf(p),name(p)].filter(Boolean).join('/'):'';
   window.pfDeskPhysicalEnabled=pfPhysicalEnabled;
   const pfDeskBatches=new Map(),pfDeskBatchStorage='photoframe.desk.batches.v1';
@@ -106,7 +108,7 @@ if ((window.__TAURI__ && /^http:\/\/127\.0\.0\.1:\d+$/.test(window.__PFS_API_BAS
       if(busy||!last||!window.confirm('Вернуть последний файл: '+last.to+' → '+last.from+'?'))return;
       busy=true;backup.disabled=close.disabled=undoButton.disabled=true;
       try{const id=last.id,uid=last.uid,from=last.from;await invoke('catalog_desk_undo',{journalId:id});
-        for(const sorted of pfPhysicalSorted.values())sorted.delete(uid);
+        for(const sorted of pfPhysicalSorted.values())sorted.delete(uid);pfSavePhysicalSorted();
         window.dispatchEvent(new CustomEvent('pf-physical-undo',{detail:{id}}));
         const refreshed=await loadPhotos();feedback.textContent=refreshed&&pfPhysicalPath(pfPhotoIndex.get(uid))===from?'Файл возвращён.':'Отмена подтверждена, но требуется обновление каталога.';
       }catch(e){feedback.textContent='Ошибка: '+(e.message||e);}
@@ -158,7 +160,7 @@ if ((window.__TAURI__ && /^http:\/\/127\.0\.0\.1:\d+$/.test(window.__PFS_API_BAS
           if(!outcome||!Array.isArray(outcome.completed))throw Error('Не удалось прочитать результат. Обновите каталог.');
           if(!pfPhysicalSorted.has(scope))pfPhysicalSorted.set(scope,new Map());
           const items=outcome.completed.map(item=>({...item,physical:true,scope}));
-          for(const item of items)pfPhysicalSorted.get(scope).set(item.uid,item.to);
+          for(const item of items)pfPhysicalSorted.get(scope).set(item.uid,item.to);pfSavePhysicalSorted();
           result={items,error:outcome.error};dialog.close();
         }
       }catch(e){feedback.textContent=String(e.message||e);checked=null;submit.textContent='Проверить';}
@@ -176,7 +178,7 @@ if ((window.__TAURI__ && /^http:\/\/127\.0\.0\.1:\d+$/.test(window.__PFS_API_BAS
     if(item.physical){
       if(!pfPhysicalEnabled)throw Error('Файловая отмена недоступна.');
       await invoke('catalog_desk_undo',{journalId:item.id});
-      pfPhysicalSorted.get(item.scope)?.delete(item.uid);
+      for(const sorted of pfPhysicalSorted.values())sorted.delete(item.uid);pfSavePhysicalSorted();
       if(!deferRefresh){item.refreshOk=await loadPhotos()&&pfPhysicalPath(pfPhotoIndex.get(item.uid))===item.from;if(!item.refreshOk)setError('Отмена подтверждена, но каталог требует обновления.');}
       if(item.scope===pfDeskScope()){const key=pfDeskBatchKey(),ids=pfDeskBatches.get(key)||[];if(!ids.includes(item.uid)){pfDeskBatches.set(key,[...ids,item.uid]);pfDeskSaveBatches();}}
       return true;
@@ -188,7 +190,7 @@ if ((window.__TAURI__ && /^http:\/\/127\.0\.0\.1:\d+$/.test(window.__PFS_API_BAS
     return true;
   };
   window.pfDeskVerifyUndo=async(items)=>{const refreshed=await loadPhotos();for(const item of items)item.refreshOk=refreshed&&pfPhysicalPath(pfPhotoIndex.get(item.uid))===item.from;if(items.some(item=>!item.refreshOk))setError('Отмена подтверждена, но каталог требует обновления.');};
-  window.pfDeskReset=()=>{const scope=pfDeskScope();pfDeskPhysicalSorted.delete(scope);pfDeskQueue.delete(scope);for(const key of pfDeskBatches.keys())if(JSON.parse(key)[0]===scope)pfDeskBatches.delete(key);pfDeskSaveBatches();const saved=pfDeskSave();state.page=0;render();return saved;};
+  window.pfDeskReset=()=>{const scope=pfDeskScope();pfPhysicalSorted.delete(scope);const physicalSaved=pfSavePhysicalSorted();pfDeskQueue.delete(scope);for(const key of pfDeskBatches.keys())if(JSON.parse(key)[0]===scope)pfDeskBatches.delete(key);pfDeskSaveBatches();const saved=pfDeskSave();state.page=0;render();return saved&&physicalSaved;};
   window.pfDeskHasSorted=()=>{const scope=pfDeskScope();return [...(pfDeskQueue.get(scope)?.keys()||[]),...(pfPhysicalSorted.get(scope)?.keys()||[])].some(uid=>pfDeskSorted(scope,uid));};
   let debounce,persistTimer;
   const PAGE_SIZE=48;

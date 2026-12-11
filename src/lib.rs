@@ -755,17 +755,13 @@ pub struct ExactDuplicateGroup {
 }
 
 pub fn timeline(conn: &Connection) -> rusqlite::Result<Vec<TimelineDay>> {
-    let mut stmt = conn.prepare("SELECT p.mtime,COALESCE(u.capture_date,m.capture_date) FROM photos p LEFT JOIN photo_media m ON m.uid=p.uid AND m.source_sha256=p.sha256 LEFT JOIN photo_user_metadata u ON u.uid=p.uid AND u.source_sha256=p.sha256 WHERE p.status='active'")?;
-    let dates = stmt
-        .query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
-        })?
+    // Empty capture_date explicitly denotes an unknown shooting date.
+    let mut stmt = conn.prepare("SELECT CASE WHEN u.capture_date IS NOT NULL THEN u.capture_date WHEN m.capture_date_source='exif' THEN m.capture_date END FROM photos p LEFT JOIN photo_media m ON m.uid=p.uid AND m.source_sha256=p.sha256 LEFT JOIN photo_user_metadata u ON u.uid=p.uid AND u.source_sha256=p.sha256 WHERE p.status='active'")?;
+    let dates = stmt.query_map([], |row| row.get::<_, Option<String>>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     let mut counts = std::collections::BTreeMap::<String, u64>::new();
-    for (timestamp, capture_date) in dates {
-        *counts
-            .entry(capture_date.unwrap_or_else(|| utc_date(timestamp)))
-            .or_default() += 1;
+    for capture_date in dates {
+        *counts.entry(capture_date.filter(|value| valid_iso_date(value)).unwrap_or_default()).or_default() += 1;
     }
     Ok(counts
         .into_iter()
@@ -2670,6 +2666,11 @@ mod tests {
         assert_eq!(local.user_metadata, Some(metadata.clone()));
         assert!(page(&conn, None, 10, None).unwrap().items[0].user_metadata.is_none());
         assert_eq!(date_memories(&conn, "05-12", 2025).unwrap()[0].capture_year, 2020);
+        assert_eq!(timeline(&conn).unwrap()[0].capture_date, "2020-05-12");
+        let album = create_virtual_album(&conn, "2020", &VirtualAlbumRule {
+            capture_year: Some(2020), favorite: None, media_kind: None, date_from: None, date_to: None,
+        }).unwrap();
+        assert_eq!(virtual_album_photo_ids(&conn, &album, 0, 10).unwrap(), vec![photo.photo_uid.clone()]);
         assert_eq!(read_user_metadata(&conn, &photo.photo_uid).unwrap().original_date_source.as_deref(), Some("file_mtime"));
         assert_eq!(std::fs::read(&path).unwrap(), original);
         metadata.capture_date = None;
@@ -2679,6 +2680,8 @@ mod tests {
         }]).unwrap();
         assert_eq!(page(&conn, None, 10, None).unwrap().items[0].capture_date_source, "file_mtime");
         assert!(date_memories(&conn, "05-12", 2025).unwrap().is_empty());
+        assert!(timeline(&conn).unwrap()[0].capture_date.is_empty());
+        assert!(virtual_album_photo_ids(&conn, &album, 0, 10).unwrap().is_empty());
     }
 
     #[test]

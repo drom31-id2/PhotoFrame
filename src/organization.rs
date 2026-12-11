@@ -1521,6 +1521,48 @@ mod tests {
         fs::write(p, s).unwrap()
     }
     #[test]
+    fn desk_journal_undo_order_survives_catalog_reopen() {
+        let d = tempdir().unwrap();
+        let root = d.path().join("photos");
+        let journals = d.path().join("journals");
+        let database = d.path().join("catalog.sqlite3");
+        fs::create_dir(&root).unwrap();
+        image::RgbImage::from_pixel(8, 8, image::Rgb([20,40,60])).save(root.join("a.png")).unwrap();
+        fs::copy(root.join("a.png"), root.join("b.png")).unwrap();
+        let mut conn = Connection::open(&database).unwrap();
+        crate::init(&conn).unwrap();
+        let (source, count) = crate::scan_additional_source(&mut conn, &root).unwrap();
+        assert_eq!(count, 2);
+        let uid = |conn: &Connection, name: &str| -> String {
+            conn.query_row("SELECT uid FROM photos WHERE source_id=?1 AND rel_path=?2", params![source, name], |row| row.get(0)).unwrap()
+        };
+        let first = uid(&conn, "a.png");
+        let second = uid(&conn, "b.png");
+        let a = catalog_move_for_desk_test(&mut conn, &root, &source, &first,
+            Path::new("a.png"), Path::new("sorted/a.png"), &journals).unwrap();
+        let b = catalog_move_for_desk_test(&mut conn, &root, &source, &second,
+            Path::new("b.png"), Path::new("sorted/b.png"), &journals).unwrap();
+        drop(conn);
+        let mut conn = Connection::open(&database).unwrap();
+        crate::init(&conn).unwrap();
+        assert_eq!(recover_catalog_moves(&mut conn, &journals).unwrap(), 0);
+        let stack = desk_undo_stack(&root, &journals).unwrap();
+        assert_eq!(stack.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), vec![a.as_str(),b.as_str()]);
+        assert!(undo_catalog_move_for_desk_test(&mut conn, &root, &journals, &a).is_err());
+        undo_catalog_move_for_desk_test(&mut conn, &root, &journals, &b).unwrap();
+        drop(conn);
+        let mut conn = Connection::open(&database).unwrap();
+        crate::init(&conn).unwrap();
+        assert_eq!(desk_undo_stack(&root, &journals).unwrap().last().unwrap().id, a);
+        undo_catalog_move_for_desk_test(&mut conn, &root, &journals, &a).unwrap();
+        assert!(desk_undo_stack(&root, &journals).unwrap().is_empty());
+        assert_eq!(uid(&conn, "a.png"), first);
+        assert_eq!(uid(&conn, "b.png"), second);
+        assert!(root.join("a.png").exists() && root.join("b.png").exists());
+        assert!(!root.join("sorted/a.png").exists() && !root.join("sorted/b.png").exists());
+        assert_eq!(desk_journal_entries(&root, &journals).unwrap().len(), 4);
+    }
+    #[test]
     fn preview_apply_rollback() {
         let d = tempdir().unwrap();
         let r = d.path();
