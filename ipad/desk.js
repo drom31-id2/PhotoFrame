@@ -26,7 +26,7 @@
  function toggle(uid){selected.has(uid)?selected.delete(uid):selected.add(uid);paint();}
  function openView(ids){const list=ids.map(id=>cards.get(id)).filter(Boolean).slice(0,2);if(!list.length)return;$('comparison').replaceChildren();for(const c of list){const img=document.createElement('img');img.src=c.url;img.alt=c.name;$('comparison').append(img);} $('viewer-title').textContent=list.length===2?'Сравнение':'Просмотр';$('viewer').showModal();}
  function install(item,url){const uid=item.photo_uid;const el=document.createElement('button');el.type='button';el.className='photo';el.setAttribute('aria-pressed','false');const img=document.createElement('img');img.src=url;img.alt='';img.draggable=false;const caption=document.createElement('span');caption.textContent=item.name||'Фотография';el.append(img,caption);
- const old=saved.positions[uid], pos=validPosition(old,item.sha256)?old:freePosition();const c={uid,url,name:caption.textContent,el,hash:item.sha256,x:pos.x,y:pos.y};cards.set(uid,c);board.append(el);place(c);el.style.zIndex=++z;
+ const old=saved.positions[uid], pos=validPosition(old,item.sha256)?old:freePosition();const c={uid,url,name:caption.textContent,el,hash:item.sha256,item,x:pos.x,y:pos.y};cards.set(uid,c);board.append(el);place(c);el.style.zIndex=++z;
  el.addEventListener('click',e=>{if(e.detail===0&&!busy&&!drag)toggle(uid);});
  el.addEventListener('pointerdown',e=>{if(busy||drag||e.button!==0)return;el.setPointerCapture(e.pointerId);drag={id:e.pointerId,c,startX:e.clientX,startY:e.clientY,active:false,positions:[]};controls();});
  el.addEventListener('pointermove',e=>{if(!drag||drag.id!==e.pointerId||drag.c!==c)return;const dx=(e.clientX-drag.startX)/zoom,dy=(e.clientY-drag.startY)/zoom;if(!drag.active&&Math.hypot(dx,dy)<8)return;if(!drag.active){if(!selected.has(uid)){selected.clear();selected.add(uid);}drag.positions=[...selected].map(id=>{const p=cards.get(id);p.el.style.zIndex=++z;return {id,x:p.x,y:p.y};});drag.active=true;paint();}const minX=Math.min(...drag.positions.map(p=>p.x)),minY=Math.min(...drag.positions.map(p=>p.y));for(const p of drag.positions){const target=cards.get(p.id);target.x=Math.min(20000,p.x+Math.max(-minX,dx));target.y=Math.min(20000,p.y+Math.max(-minY,dy));place(target);}bounds();});
@@ -49,7 +49,8 @@
 
  let shaChecked=false;
  async function preview(item){if(item.media_kind!=='image')return null;if(item.preview_size==null&&item.preview_sha256==null&&item.preview_url==null)return null;if(!Number.isInteger(item.preview_size)||item.preview_size<4||item.preview_size>12*1024*1024||!(/^[a-f0-9]{64}$/i.test(item.preview_sha256||'')))throw Error('Некорректные метаданные JPEG');if(!shaChecked){verifyShaImplementation();shaChecked=true;}const path='/api/v1/previews/'+encodeURIComponent(item.photo_uid);const response=await request(path);if(!/^image\/jpeg(?:;|$)/i.test(response.headers.get('content-type')||''))throw Error('Некорректный тип preview');const length=response.headers.get('content-length');if(length!==null&&Number(length)!==item.preview_size)throw Error('Размер preview не совпадает');const reader=response.body&&response.body.getReader?response.body.getReader():null;let blob;if(reader){const chunks=[];let size=0;try{for(;;){const part=await reader.read();if(part.done)break;size+=part.value.byteLength;if(size>item.preview_size)throw Error('Превышен размер preview');chunks.push(part.value);}}catch(e){await reader.cancel().catch(()=>{});throw e;}blob=new Blob(chunks,{type:'image/jpeg'});}else{blob=await response.blob();}if(blob.size!==item.preview_size)throw Error('Размер preview не совпадает');const buffer=await blob.arrayBuffer(),bytes=new Uint8Array(buffer);if(bytes[0]!==255||bytes[1]!==216)throw Error('Некорректный JPEG');const digest=globalThis.crypto&&crypto.subtle?Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',buffer)),x=>x.toString(16).padStart(2,'0')).join(''):sha256(buffer);if(digest!==item.preview_sha256.toLowerCase())throw Error('SHA-256 preview не совпадает');return URL.createObjectURL(blob);}
- async function load(){if(busy||drag||complete||cards.size>=48)return;busy=true;controls();message('Загрузка фотографий…');const staged=[];let pageSkipped=0;try{const params=new URLSearchParams({page_size:String(Math.min(24,48-cards.size))});if(identity){for(const [k,v] of Object.entries(identity))params.set(k,String(v));}if(cursor)params.set('cursor',cursor);const data=await json('/api/v1/snapshot?'+params);const nextIdentity={library_id:data.library_id,generation:data.generation,revision:data.revision};if(typeof data.library_id!=='string'||typeof data.generation!=='string'||!Number.isSafeInteger(data.revision)||!Number.isSafeInteger(data.total)||!Array.isArray(data.items)||typeof data.complete!=='boolean')throw Error('Некорректный снимок каталога');if(identity&&(Object.keys(identity).some(k=>identity[k]!==nextIdentity[k])||total!==data.total))throw Error('Каталог изменился. Обновите стол.');if(!data.complete&&(typeof data.next_cursor!=='string'||!data.next_cursor||data.next_cursor===cursor||!data.items.length))throw Error('Некорректный курсор');if(!identity){storageKey='pfs-desk-v1:'+JSON.stringify([data.library_id,data.generation]);saved=readSaved(storageKey);zoom=saved.zoom;$('zoom').value=zoom*100;}const pageSeen=new Set();for(const item of data.items){if(typeof item.photo_uid!=='string'||!(/^[a-f0-9]{64}$/i.test(item.sha256||''))||seen.has(item.photo_uid)||pageSeen.has(item.photo_uid))throw Error('Повтор записи каталога');pageSeen.add(item.photo_uid);if(item.deleted||saved.hidden[item.photo_uid]===item.sha256){pageSkipped++;continue;}const installed=cards.get(item.photo_uid);if(installed){if(installed.hash!==item.sha256)throw Error('Версия снимка изменилась. Обновите стол.');continue;}const url=await preview(item);if(url)staged.push({item,url});else pageSkipped++;}if(staged.length+cards.size>48)throw Error('Сервер превысил размер страницы');const finalParams=new URLSearchParams({...nextIdentity,page_size:'1'});const final=await json('/api/v1/snapshot?'+finalParams);if(Object.keys(nextIdentity).some(k=>final[k]!==nextIdentity[k])||final.total!==data.total)throw Error('Каталог изменился во время загрузки');for(const entry of staged){install(entry.item,entry.url);remember(cards.get(entry.item.photo_uid));}persist();for(const id of pageSeen)seen.add(id);skipped+=pageSkipped;identity=nextIdentity;cursor=data.next_cursor;complete=data.complete;total=data.total;bounds();message('На столе: '+cards.size+' · просмотрено записей: '+seen.size+' из '+total+' · пропущено: '+skipped+(writable?'. Тестовая сортировка.':'. Только чтение.'));}catch(e){for(const entry of staged)if(!cards.has(entry.item.photo_uid))URL.revokeObjectURL(entry.url);message(String(e.message||e));}finally{busy=false;controls();}}
+ async function load(){if(busy||drag||complete||cards.size>=48)return;busy=true;controls();message('Загрузка фотографий…');const staged=[];let pageSkipped=0;try{const params=new URLSearchParams({page_size:String(Math.min(24,48-cards.size))});if(identity){for(const [k,v] of Object.entries(identity))params.set(k,String(v));}if(cursor)params.set('cursor',cursor);const data=await json('/api/v1/snapshot?'+params);const nextIdentity={library_id:data.library_id,generation:data.generation,revision:data.revision};if(typeof data.library_id!=='string'||typeof data.generation!=='string'||!Number.isSafeInteger(data.revision)||!Number.isSafeInteger(data.total)||!Array.isArray(data.items)||typeof data.complete!=='boolean')throw Error('Некорректный снимок каталога');if(identity&&(Object.keys(identity).some(k=>identity[k]!==nextIdentity[k])||total!==data.total))throw Error('Каталог изменился. Обновите стол.');if(!data.complete&&(typeof data.next_cursor!=='string'||!data.next_cursor||data.next_cursor===cursor||!data.items.length))throw Error('Некорректный курсор');if(!identity){storageKey='pfs-desk-v1:'+JSON.stringify([data.library_id,data.generation]);saved=readSaved(storageKey);zoom=saved.zoom;$('zoom').value=zoom*100;}const pageSeen=new Set();for(const item of data.items){if(typeof item.photo_uid!=='string'||!(/^[a-f0-9]{64}$/i.test(item.sha256||''))||seen.has(item.photo_uid)||pageSeen.has(item.photo_uid))throw Error('Повтор записи каталога');pageSeen.add(item.photo_uid);if(item.deleted||saved.hidden[item.photo_uid]===item.sha256){pageSkipped++;continue;}const installed=cards.get(item.photo_uid);if(installed){if(installed.hash!==item.sha256)throw Error('Версия снимка изменилась. Обновите стол.');continue;}const url=await preview(item);if(url)staged.push({item,url});else pageSkipped++;}if(staged.length+cards.size>48)throw Error('Сервер превысил размер страницы');const finalParams=new URLSearchParams({...nextIdentity,page_size:'1'});const final=await json('/api/v1/snapshot?'+finalParams);if(Object.keys(nextIdentity).some(k=>final[k]!==nextIdentity[k])||final.total!==data.total)throw Error('Каталог изменился во время загрузки');for(const entry of staged){install(entry.item,entry.url);remember(cards.get(entry.item.photo_uid));}persist();for(const id of pageSeen)seen.add(id);skipped+=pageSkipped;identity=nextIdentity;cursor=data.next_cursor;complete=data.complete;total=data.total;bounds();message('На столе: '+cards.size+' · просмотрено записей: '+seen.size+' из '+total+' · пропущено: '+skipped+(writable?'. Тестовая сортировка.':'. Только чтение.'));}catch(e){for(const entry of staged)if(!cards.has(entry.item.photo_uid))URL.revokeObjectURL(entry.url);if(e.status===409||/Каталог изменился|Версия снимка изменилась/.test(e.message||'')){writable=false;lastAction=null;mode.textContent='Запись приостановлена · обновите стол';}message(String(e.message||e));}finally{busy=false;controls();}}
+ async function refill(){for(let i=0;i<4&&cards.size<48&&!complete;i++){const previous=cursor;await load();if(!complete&&previous===cursor)break;}}
  async function albums(){
   const epoch=++albumEpoch;
   const capability=await json('/api/v1/desk/capabilities').catch(()=>null);
@@ -84,11 +85,12 @@
  async function recoverWrite(error){
   lastAction=null;
   message(error.status===409?'Каталог или альбом изменён. Обновите стол; повторной записи не было.':'Результат операции не подтверждён. Проверьте альбом и обновите стол; повторной записи не будет.');
-  await albums();
+  await albums();writable=false;mode.textContent='Запись приостановлена · обновите стол';controls();
  }
  async function assign(album){
   if(busy||drag||!writable||!identity||album.kind!=='manual'||!selected.size)return;
   const items=[...selected].map(id=>{const c=cards.get(id);return {uid:id,sha256:c.hash};});
+  const restoredItems=items.map(i=>cards.get(i.uid).item), originalNeighbors=new Set([...cards.keys()].filter(id=>!selected.has(id)));
   if(!window.confirm('Добавить '+items.length+' снимк. в альбом «'+album.name+'»? Оригиналы не перемещаются.'))return;
   busy=true;controls();
   let ok=false;
@@ -97,11 +99,11 @@
    const result=await json('/api/v1/desk/album-batch',{...identity,album_id:album.album_id,items});
    if(result.album_id!==album.album_id||!sameIds(result.confirmed,ids)||!Array.isArray(result.added)||new Set(result.added).size!==result.added.length||!result.added.every(id=>ids.includes(id))||
       (result.added.length?typeof result.receipt!=='string'||result.revision!==before+1:result.receipt!==null||result.revision!==before))throw Error('Некорректное подтверждение сервера');
-   updateRevision(result.revision);lastAction={album:album.album_id,receipt:result.receipt,items,added:result.added,revision:result.revision};
+   updateRevision(result.revision);lastAction={album:album.album_id,receipt:result.receipt,items,restoredItems,originalNeighbors,added:result.added,revision:result.revision};
    hideConfirmed(items);await albums();ok=true;
    message('Добавлено: '+result.added.length+' · уже в альбоме: '+(items.length-result.added.length)+'. Снимки убраны со стола.');
   }catch(e){await recoverWrite(e);}finally{busy=false;controls();}
-  if(ok&&cards.size<48&&!complete)await load();
+  if(ok&&cards.size<48&&!complete)await refill();
  }
  async function undoSort(){
   if(busy||drag||!writable||!lastAction||!identity)return;
@@ -115,9 +117,30 @@
     updateRevision(result.revision);
    }else{const current=await json('/api/v1/snapshot?'+new URLSearchParams({...identity,page_size:'1'}));if(Object.keys(identity).some(k=>current[k]!==identity[k]))throw Error('Каталог изменился');updateRevision(identity.revision);}
    for(const item of action.items)if(saved.hidden[item.uid]===item.sha256)delete saved.hidden[item.uid];
-   lastAction=null;persist();await albums();ok=true;message('Сортировка отменена. Ранее существовавшие связи не изменены.');
+   lastAction=null;persist();
+   // The server has already committed. Restore cards from the verified versions,
+   // without moving the original neighboring cards, even if the queue filled up.
+   const staged=[];
+   try{
+    for(const item of action.restoredItems)if(!cards.has(item.photo_uid)){
+     const url=await preview(item);if(url)staged.push({item,url});
+    }
+    const current=await json('/api/v1/snapshot?'+new URLSearchParams({...identity,page_size:'1'}));
+    if(Object.keys(identity).some(k=>current[k]!==identity[k]))throw Error('Каталог изменился');
+    const overflow=Math.max(0,cards.size+staged.length-48);
+    const expendable=[...cards.values()].filter(c=>!action.originalNeighbors.has(c.uid));
+    if(expendable.length<overflow)throw Error('Нет места для возврата карточек');
+    for(const c of expendable.slice(0,overflow)){remember(c);selected.delete(c.uid);URL.revokeObjectURL(c.url);c.el.remove();cards.delete(c.uid);}
+    for(const entry of staged){install(entry.item,entry.url);remember(cards.get(entry.item.photo_uid));}
+    history.length=0;persist();bounds();paint();
+   }catch(e){
+    for(const entry of staged)if(!cards.has(entry.item.photo_uid))URL.revokeObjectURL(entry.url);
+    await albums();writable=false;mode.textContent='Запись приостановлена · обновите стол';
+    message('Сервер подтвердил отмену, но карточки не удалось восстановить. Обновите стол.');return;
+   }
+   await albums();ok=true;message('Сортировка отменена. Ранее существовавшие связи не изменены.');
   }catch(e){await recoverWrite(e);}finally{busy=false;controls();}
-  if(ok&&cards.size<48&&!complete)await load();
+  if(ok&&cards.size<48&&!complete)await refill();
  }
  sortUndo.onclick=undoSort;
  createButton.onclick=async()=>{
@@ -128,7 +151,7 @@
    if(typeof result.album_id!=='string'||result.revision!==identity.revision+1)throw Error('Некорректное подтверждение');
    updateRevision(result.revision);lastAction=null;await albums();ok=true;message('Альбом создан.');
   }catch(e){await recoverWrite(e);}finally{busy=false;controls();}
-  if(ok&&cards.size<48&&!complete)await load();
+  if(ok&&cards.size<48&&!complete)await refill();
  };
  $('connect').addEventListener('submit',async e=>{e.preventDefault();if(busy||drag)return;token=$('token').value.trim();$('token').value='';release();await load();if(identity)await albums();});
  $('refresh').onclick=async()=>{if(busy||drag)return;release();await load();if(identity)await albums();};$('more').onclick=load;$('clear').onclick=()=>{if(busy||drag)return;selected.clear();paint();};$('view').onclick=()=>openView([...selected]);$('close-view').onclick=()=>$('viewer').close();$('undo').onclick=()=>{if(drag||busy)return;for(const p of history.pop()||[]){const c=cards.get(p.id);if(c){Object.assign(c,{x:p.x,y:p.y});place(c);remember(c);}}persist();bounds();controls();};$('zoom').oninput=e=>{if(drag||busy){e.target.value=zoom*100;return;}zoom=Number(e.target.value)/100;saved.zoom=zoom;persist();for(const c of cards.values())place(c);bounds();};hideButton.onclick=()=>{if(busy||drag)return;for(const id of selected){const c=cards.get(id);if(!c)continue;saved.hidden[id]=c.hash;delete saved.positions[id];URL.revokeObjectURL(c.url);c.el.remove();cards.delete(id);}selected.clear();history.length=0;persist();bounds();controls();message('Снимки скрыты только на этом устройстве. Альбомы и файлы не изменены.');if(cards.size<48&&!complete)load();};resetButton.onclick=async()=>{if(busy||drag||!window.confirm('Вернуть все локально скрытые снимки и сбросить раскладку?'))return;try{if(storageKey)localStorage.removeItem(storageKey);}catch(e){message('Не удалось очистить локальные настройки.');return;}release();await load();if(identity)await albums();};window.addEventListener('resize',bounds);controls();
