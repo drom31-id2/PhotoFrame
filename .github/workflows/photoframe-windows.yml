@@ -1,0 +1,62 @@
+name: PhotoFrame Windows release
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/photoframe-windows.yml']
+  workflow_dispatch:
+    inputs:
+      checkpoint:
+        description: Full native commit SHA (or native)
+        required: true
+        default: native
+permissions:
+  contents: read
+concurrency:
+  group: photoframe-windows-release
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: Checkout requested checkpoint
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ inputs.checkpoint || '6968b19c688601d21fe7f4eff70fdab781b2363e' }}
+          persist-credentials: false
+      - name: Build locked Windows executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sha = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve source commit' }
+          Write-Host "Source: $sha"
+          rustup run stable rustc --version
+          if ($LASTEXITCODE -ne 0) { throw 'Rust unavailable' }
+          rustup run stable cargo build --release --locked --bin photoframe-sync
+          if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
+      - name: Package executable and SHA-256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sha = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve source commit' }
+          $short = $sha.Substring(0, 8)
+          New-Item -ItemType Directory -Path delivery, out | Out-Null
+          Copy-Item -LiteralPath target/release/photoframe-sync.exe -Destination delivery/
+          $hash = (Get-FileHash delivery/photoframe-sync.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          @("Source commit: $sha", "Build: cargo build --release --locked --bin photoframe-sync", "Status: compiled; runtime acceptance not performed", "EXE SHA-256: $hash") | Set-Content delivery/BUILD-REPORT.txt -Encoding utf8
+          "$hash  photoframe-sync.exe" | Set-Content delivery/photoframe-sync.exe.sha256 -Encoding ascii
+          $name = "PhotoFrame-$short.zip"
+          Compress-Archive -Path delivery/* -DestinationPath "out/$name"
+          $zipHash = (Get-FileHash "out/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$zipHash  $name" | Set-Content "out/$name.sha256" -Encoding ascii
+          "Source: $sha" >> $env:GITHUB_STEP_SUMMARY
+          "ZIP SHA-256: $zipHash" >> $env:GITHUB_STEP_SUMMARY
+      - name: Upload delivery pack
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: PhotoFrame-Windows-Delivery
+          path: out/*
+          retention-days: 3
+          if-no-files-found: error
