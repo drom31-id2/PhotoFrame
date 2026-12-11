@@ -436,6 +436,84 @@ async fn add_album_photo_api(
     Ok(StatusCode::NO_CONTENT)
 }
 
+// First stage of tablet sorting: loopback-only, synthetic catalog only.
+// Do not expose through a reverse proxy until a separate authenticated
+// transport and capability boundary has been implemented.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeskAlbumItem {
+    uid: String,
+    sha256: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeskAlbumBatch {
+    library_id: String,
+    generation: String,
+    revision: u64,
+    album_id: String,
+    items: Vec<DeskAlbumItem>,
+}
+
+async fn desk_album_batch_api(
+    State(s): State<AppState>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    Json(request): Json<DeskAlbumBatch>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if s.lan_enabled || !is_loopback_peer(remote) || s.desk_test_id.is_none() {
+        return Err((StatusCode::FORBIDDEN, "synthetic loopback session required".into()));
+    }
+    let mut db = s.db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "database lock".into()))?;
+    desk_test_catalog_root(&s, &db).map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "synthetic source not validated".into()))?;
+    desk_album_batch(&mut db, request).map(Json)
+}
+
+fn desk_album_batch(db: &mut Connection, request: DeskAlbumBatch) -> Result<serde_json::Value, (StatusCode, String)> {
+    let invalid = || (StatusCode::BAD_REQUEST, "invalid album batch".to_string());
+    let conflict = || (StatusCode::CONFLICT, "catalog or album changed; refresh".to_string());
+    let internal = |_| (StatusCode::INTERNAL_SERVER_ERROR, "album transaction failed".to_string());
+    if request.items.is_empty() || request.items.len() > 48 || request.album_id.len() > 128 {
+        return Err(invalid());
+    }
+    let mut seen = std::collections::HashSet::new();
+    for item in &request.items {
+        if item.uid.is_empty() || item.uid.len() > 128 || item.sha256.len() != 64 ||
+            !item.sha256.bytes().all(|b| b.is_ascii_hexdigit()) || !seen.insert(item.uid.as_str()) {
+            return Err(invalid());
+        }
+    }
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
+    if meta(&tx, "library_id").map_err(internal)? != request.library_id ||
+        meta(&tx, "generation").map_err(internal)? != request.generation ||
+        photoframe_sync::revision(&tx).map_err(internal)? != request.revision {
+        return Err(conflict());
+    }
+    let manual: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM albums WHERE album_id=?1 AND kind='manual')",
+        [&request.album_id], |r| r.get(0)).map_err(internal)?;
+    if !manual { return Err(conflict()); }
+    // Validate the entire group before inserting any membership.
+    for item in &request.items {
+        let valid: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM photos WHERE uid=?1 AND sha256=?2 AND status='active')",
+            rusqlite::params![item.uid,item.sha256], |r| r.get(0)).map_err(internal)?;
+        if !valid { return Err(conflict()); }
+    }
+    let mut added = Vec::new();
+    for item in &request.items {
+        if add_album_photo(&tx, &request.album_id, &item.uid, 0).map_err(internal)? {
+            added.push(item.uid.clone());
+        }
+    }
+    if !added.is_empty() {
+        let next = request.revision.checked_add(1).filter(|n| *n <= i64::MAX as u64).ok_or_else(conflict)?;
+        tx.execute("UPDATE meta SET value=?1 WHERE key='revision'", [next.to_string()]).map_err(internal)?;
+    }
+    let revision = photoframe_sync::revision(&tx).map_err(internal)?;
+    tx.commit().map_err(internal)?;
+    Ok(serde_json::json!({"revision":revision,"album_id":request.album_id,"added":added,
+        "confirmed":request.items.iter().map(|i| &i.uid).collect::<Vec<_>>() }))
+}
+
 async fn remove_album_photo_api(
     State(s): State<AppState>,
     axum::extract::Path((album_id, uid)): axum::extract::Path<(String, String)>,
@@ -775,6 +853,7 @@ fn router(state: AppState) -> Router {
         .route("/v1/timeline", get(timeline_api))
         .route("/v1/sources", get(sources_api))
         .route("/v1/albums", get(albums_api).post(create_album_api))
+        .route("/v1/desk/album-batch", axum::routing::post(desk_album_batch_api))
         .route(
             "/v1/virtual-albums",
             get(virtual_albums_api).post(create_virtual_album_api),
