@@ -21,9 +21,9 @@ session = None
 backend = None
 chromedriver = None
 
-def req(address, data=None, method=None):
+def req(address, data=None, method=None, timeout=15):
     body = None if data is None else json.dumps(data).encode()
-    with opener.open(urllib.request.Request(address, body, {"Content-Type": "application/json"}, method=method), timeout=15) as r:
+    with opener.open(urllib.request.Request(address, body, {"Content-Type": "application/json"}, method=method), timeout=timeout) as r:
         return json.load(r)
 
 def until(fn, label, timeout=35):
@@ -101,9 +101,14 @@ try:
         driver_exe=Path(os.environ.get("CHROMEWEBDRIVER",""))/"chromedriver.exe"
         command=str(driver_exe) if driver_exe.is_file() else "chromedriver"
         with (out/"chromedriver.log").open("wb") as log2:
-            chromedriver=subprocess.Popen([command,"--port=19515"],stdout=log2,stderr=subprocess.STDOUT)
+            chromedriver=subprocess.Popen([command,"--port=19515","--verbose"],stdout=log2,stderr=subprocess.STDOUT)
             until(lambda: req(driver+"/status")["value"]["ready"],"ChromeDriver")
-            result=req(driver+"/session",{"capabilities":{"alwaysMatch":{"browserName":"chrome","unhandledPromptBehavior":"ignore","goog:chromeOptions":{"args":["--headless=new","--window-size=1440,1000","--no-first-run"]}}}})
+            options={"args":["--headless=new","--window-size=1440,1000","--no-first-run","--no-default-browser-check","--disable-background-networking","--user-data-dir="+str(root/"chrome-profile")]}
+            binary=Path(os.environ["ProgramFiles"])/"Google"/"Chrome"/"Application"/"chrome.exe"
+            if binary.is_file():
+                options["binary"]=str(binary)
+            # Chrome startup may exceed the default 15-second HTTP command deadline.
+            result=req(driver+"/session",{"capabilities":{"alwaysMatch":{"browserName":"chrome","unhandledPromptBehavior":"ignore","goog:chromeOptions":options}}},timeout=90)
             session=result["value"]["sessionId"]
             wd("/url",{"url":url+"/ipad/desk/"})
             until(lambda: js("return !!document.querySelector('#connect button')"),"desk page")
