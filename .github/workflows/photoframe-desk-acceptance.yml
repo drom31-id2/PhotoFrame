@@ -1,0 +1,43 @@
+name: PhotoFrame browser acceptance
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/photoframe-desk-acceptance.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  acceptance:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Checkout acceptance script
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Retrieve verified existing executable
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gh run download 48824330368 --repo drom31-id2/PhotoFrame --name PhotoFrame-Windows-Delivery --dir downloaded
+          if ($LASTEXITCODE -ne 0) { throw 'Artifact download failed' }
+          $zip = Get-Item downloaded/PhotoFrame-6968b19c.zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '299415e001739b8023fdbeee35ab0c1111e23be34318992c50458a6b7fd8527e') { throw 'Delivery ZIP digest mismatch' }
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath delivery
+          if ((Get-FileHash delivery/photoframe-sync.exe -Algorithm SHA256).Hash -ne '380b82a83478f1dc96cee37c48ff9036a4f6b60c178b89ffb865a8de5160b7ba') { throw 'EXE digest mismatch' }
+      - name: Run one synthetic browser acceptance
+        shell: pwsh
+        run: |
+          python tools/ci-desk-acceptance.py
+          if ($LASTEXITCODE -ne 0) { throw 'Browser acceptance failed; inspect report and logs' }
+      - name: Upload acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: PhotoFrame-Desk-Acceptance
+          path: acceptance-report/
+          retention-days: 3
+          if-no-files-found: warn
